@@ -1,0 +1,47 @@
+cff-version: 1.2.0
+message: "Si utilizas este software en tu investigación, por favor cita con estos metadatos."
+type: software
+title: "Metamodelo de Optimización Robusta para Planificación de Evacuaciones ante Huracanes"
+abstract: >
+  Implementación computacional del metamodelo jerárquico de optimización robusta
+  Evacuac^Robusta ≡ PII^R(PI^S(PII^D(PI^D))) para planificación pre-desastre de
+  evacuaciones ante huracanes. Integra programación lineal entera mixta, programación
+  estocástica de dos etapas, optimización robusta con conjuntos caja y optimización
+  robusta adaptativa con reglas de decisión afines. Validado con la instancia
+  "Mateo" (Huracán Matthew, Santiago de Cuba, 2016).
+authors:
+  - family-names: Fernández-Fernández
+    given-names: Yasmany
+    orcid: "https://orcid.org/0000-0002-9530-4028"
+    affiliation: >
+      Universidad Politécnica Estatal del Carchi (UPEC), Ecuador /
+      Universidad de La Habana, Cuba
+    email: yfernandezf@upec.edu.ec
+repository-code: "https://github.com/yasmaforever85/metamodelo_evacuacion"
+license: MIT
+version: "1.0.0"
+date-released: "2026-03-20"
+keywords:
+  - robust optimization
+  - hurricane evacuation planning
+  - stochastic programming
+  - adaptive robust optimization
+  - neutrosophic sets
+  - operations research
+  - mixed integer linear programming
+  - vehicle scheduling
+  - multicommodity flow
+  - DJO decomposition
+references:
+  - type: thesis
+    title: >
+      Metamodelo de Optimización Robusta para la Planificación Pre-Desastre
+      de Evacuaciones ante Huracanes
+    authors:
+      - family-names: Fernández-Fernández
+        given-names: Yasmany
+    institution:
+      name: "Universidad de La Habana"
+      country: CU
+    year: 2026
+    thesis-type: "Tesis doctoral en Ciencias Matemáticas"
