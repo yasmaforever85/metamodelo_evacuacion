@@ -187,8 +187,6 @@ Si utilizas este software en tu investigación, por favor cita:
 **Autor principal:**
 Yasmany Fernández-Fernández
 ORCID: [0000-0002-9530-4028](https://orcid.org/0000-0002-9530-4028)
-Correo: yfernandezf@upec.edu.ec
-Universidad Politécnica Estatal del Carchi (UPEC), Ecuador /
 Universidad de La Habana, Cuba
 
 **Directores de tesis:**
