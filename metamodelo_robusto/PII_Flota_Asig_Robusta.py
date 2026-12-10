@@ -25,14 +25,36 @@ COMPATIBILIDAD:
 
     No modifica la lógica del estocástico ni del reporte XLSX.
 
-ENFOQUE ROBUSTO:
+ENFOQUE ROBUSTO (v3.2 — caja anclada a los escenarios de PI^S):
     La robustez se introduce en PII^R mediante un conjunto tipo caja (box
-    uncertainty) sobre los tiempos:
+    uncertainty) sobre los tiempos. La caja se construye en DOS modos:
 
-        τ_r^rob   = (1 + ρ_duracion)   · τ_r
-        ρ_r1r2^rob = (1 + ρ_reposicion) · ρ_r1r2
+    MODO 1 — ANCLADO A ESCENARIOS (preferente, sugerencia de la Tutora
+    Principal): las distancias —y por tanto los tiempos— varían según los
+    escenarios s ∈ S descritos y considerados en el Modelo 1 estocástico
+    (PI^S), que permanece SIN VARIACIÓN. Para cada escenario se deriva un
+    factor de alargamiento de distancia ζ^s (de 'factor_distancia' si el
+    escenario lo trae, o derivado de factor_demanda), y cada ruta se
+    protege a su PEOR escenario:
+
+        ζ_max      = max(1, max_s ζ^s)          [o por ruta si se
+                                                 suministran duraciones
+                                                 por escenario]
+        τ_r^rob    = ceil( ζ_max · τ_r )
+
+    ⚠️ CUIDADO (robusto estático): se emplea ÚNICAMENTE el SOPORTE del
+    ensemble —el conjunto de valores que los escenarios declaran
+    posibles—; las probabilidades p_s NO intervienen en ningún cálculo
+    de esta capa. Activar con anclar_caja_a_escenarios_pis(...) ANTES de
+    construir_parametros_robustos().
+
+    MODO 2 — FACTOR UNIFORME (respaldo, comportamiento heredado):
+        τ_r^rob    = ceil( (1 + ρ_duracion)   · τ_r )
+        ρ_r1r2^rob = ceil( (1 + ρ_reposicion) · ρ_r1r2 )
 
     y se usan estos parámetros en las restricciones de tiempo del MIP de flota.
+    Corresponde en la tesis al caso particular ζ_r^s ≡ 1 + ρ^τ (Cap. IV,
+    § 4.2.1).
 
 VERSIÓN: V3.1 - Herencia DJO para escalabilidad
     • Hereda de DJO (Descomposición Jerárquica por Orígenes) si disponible
@@ -288,9 +310,12 @@ class PII_Flota_Asig_Robusta(_BaseSolverPIID):
         vehiculos: List[Dict[str, Any]],
         parametros_tiempo: Optional[Dict[str, Any]] = None,
         parametros_robustos: Optional[Dict[str, float]] = None,
+        asignacion_vo: Optional[Dict[Tuple[str, str], bool]] = None,
     ) -> None:
 
-        super().__init__(rutas_problema_I, vehiculos, parametros_tiempo)
+        # 🆕 v-2026-10: la matriz VehOrig de P_II^D se respeta en P_II^R (Ec. 4.10)
+        super().__init__(rutas_problema_I, vehiculos, parametros_tiempo,
+                         asignacion_vo=asignacion_vo)
 
         defaults_rb = {
             "rho_duracion": 0.25,    # +25% en tiempos de ruta
@@ -303,10 +328,182 @@ class PII_Flota_Asig_Robusta(_BaseSolverPIID):
 
         self.duraciones_robustas: Dict[Any, int] = {}
         self.reposicion_robusta: Dict[Tuple[Any, Any], int] = {}
-        
+
+        # 🆕 v3.2 — Caja anclada a los escenarios de PI^S (Tutora Principal):
+        #    la incertidumbre temporal se deriva del SOPORTE de los escenarios
+        #    del Modelo 1 estocástico (sin probabilidades). Si no se ancla,
+        #    se mantiene el comportamiento heredado con ρ uniforme.
+        self.caja_anclada: bool = False
+        self.factores_distancia_escenarios: Dict[Any, float] = {}  # s -> ζ^s
+        self.zeta_max: Optional[float] = None                      # max_s ζ^s
+        self.zeta_max_por_ruta: Dict[Any, float] = {}              # r -> ζ_r^max
+
         # ✅ CORRECCIÓN: Inicializar tiempo_reposicionamiento si no existe en clase base
         if not hasattr(self, 'tiempo_reposicionamiento'):
             self.tiempo_reposicionamiento = {}
+
+    # ----------------------------------------------------------------------
+    # 🆕 v3.2 — Anclaje de la caja a los escenarios de PI^S
+    # ----------------------------------------------------------------------
+    def anclar_caja_a_escenarios_pis(
+        self,
+        escenarios_pis: List[Dict[str, Any]],
+        correlacion_dist_demanda: str = 'positiva',
+        variacion_distancia: Optional[float] = None,
+        duraciones_por_escenario: Optional[Dict[Any, List[float]]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Ancla la caja de incertidumbre del modelo robusto ESTÁTICO a los
+        escenarios del Modelo 1 estocástico (PI^S), que permanece sin
+        variación (sugerencia de la Tutora Principal).
+
+        Fundamento (Cap. IV, § 4.2.1 de la tesis): las distancias —y por
+        tanto los tiempos— varían según los escenarios s ∈ S ya descritos
+        y considerados en PI^S. Para cada escenario se deriva el factor de
+        alargamiento ζ^s y cada ruta se protege a su PEOR escenario:
+
+            ζ_r^max = max_{s ∈ S ∪ {0}} ζ_r^s   (≥ 1, incluye el nominal)
+            τ_r^rob = ceil( ζ_r^max · τ_r )     (Ec. 4.2 de la tesis)
+
+        ⚠️ SIN PROBABILIDADES: esta capa robusta emplea únicamente el
+        SOPORTE del ensemble; las probabilidades p_s de los escenarios NO
+        intervienen en ningún cálculo (paradigma robusto puro).
+
+        Args:
+            escenarios_pis: escenarios de PI^S. Se usa 'factor_distancia'
+                si existe; en su defecto se deriva de 'factor_demanda'
+                (o se infiere de 'fi' / nombre del escenario) mediante
+                ζ^s = 1 + (δ^s − 1)·κ con κ = variacion_distancia /
+                variacion_demanda (Ec. 4.1a de la tesis).
+            correlacion_dist_demanda: 'positiva' (default), 'negativa'
+                o 'independiente'.
+            variacion_distancia: si None, usa 0.75 × variación de demanda
+                (mismo criterio que la capa ARO, coherencia de cadena).
+            duraciones_por_escenario: opcional, dict ruta -> lista de
+                duraciones por escenario (matrices suministradas por las
+                autoridades). Si se da, ζ_r^max se calcula POR RUTA como
+                max_s dur_r^s / dur_r^nom y tiene prioridad sobre el
+                factor global.
+
+        Returns:
+            Dict con 'zeta_max', 'factores' (s -> ζ^s) y 'modo'.
+        """
+        # 🆕 v3.3 (Asere 2026-10): la capa P_II^R del Capítulo V usa la caja
+        # UNIFORME (1+ρ^τ), caso particular de §4.2.1 verificado en la V4.
+        # El anclaje de la caja solo se activa si se pide explícitamente con
+        # parametros_robustos={'anclar_caja': True}.
+        if not bool(self.params_robustos.get('anclar_caja', False)):
+            print("\n   ℹ️  P_II^R con caja UNIFORME (1+ρ^τ): anclaje de caja desactivado "
+                  "(configuración del Capítulo V).")
+            return {'zeta_max': None, 'factores': {}, 'zeta_max_por_ruta': {}, 'modo': 'uniforme'}
+
+        if not escenarios_pis and not duraciones_por_escenario:
+            raise ValueError(
+                "Se requiere escenarios_pis o duraciones_por_escenario "
+                "para anclar la caja."
+            )
+
+        print("\n" + "═" * 75)
+        print("🔗 ANCLANDO CAJA DEL PII^R A ESCENARIOS DE PI^S (robusto estático)")
+        print("═" * 75)
+        print("   ⚠️  Sin probabilidades: solo el SOPORTE del ensemble "
+              "(las p_s no intervienen).")
+
+        # ── Vía 1 (prioritaria): duraciones por escenario suministradas ──
+        self.zeta_max_por_ruta = {}
+        if duraciones_por_escenario:
+            if not self.duraciones_rutas:
+                raise RuntimeError(
+                    "duraciones_rutas está vacío. Ejecuta preprocesar_rutas() "
+                    "antes de anclar con duraciones_por_escenario."
+                )
+            for r, lista_dur in duraciones_por_escenario.items():
+                dur_nom = float(self.duraciones_rutas.get(r, 0) or 0)
+                if dur_nom <= 0 or not lista_dur:
+                    continue
+                peor = max(float(d) for d in lista_dur)
+                self.zeta_max_por_ruta[r] = max(1.0, peor / dur_nom)
+            if self.zeta_max_por_ruta:
+                print(f"   📏 ζ_r^max por ruta (matrices suministradas): "
+                      f"{len(self.zeta_max_por_ruta)} rutas")
+
+        # ── Vía 2: factores globales ζ^s derivados de los escenarios ──
+        self.factores_distancia_escenarios = {}
+        if escenarios_pis:
+            def _inferir_factor_demanda(esc: Dict[str, Any]) -> float:
+                """Infiere factor_demanda del escenario (mismo criterio ARO)."""
+                if 'factor_demanda' in esc:
+                    return float(esc['factor_demanda'])
+                desc = str(esc.get('desc', esc.get('nombre', ''))).lower()
+                if 'pesimista' in desc or 'pessimist' in desc or 'high' in desc:
+                    return 1.20
+                if 'optimista' in desc or 'optimist' in desc or 'low' in desc:
+                    return 0.80
+                if 'nominal' in desc or 'base' in desc or 'normal' in desc:
+                    return 1.00
+                if 'fi' in esc and isinstance(esc['fi'], dict) and len(escenarios_pis) > 1:
+                    demanda_esc = sum(esc['fi'].values())
+                    demandas = [sum(e['fi'].values())
+                                for e in escenarios_pis
+                                if isinstance(e.get('fi'), dict)]
+                    if demandas:
+                        media = sum(demandas) / len(demandas)
+                        if media > 0:
+                            return demanda_esc / media
+                return 1.0
+
+            factores_demanda = [_inferir_factor_demanda(e) for e in escenarios_pis]
+            variacion_demanda = max(
+                (abs(f - 1.0) for f in factores_demanda), default=0.2
+            )
+            if variacion_distancia is None:
+                variacion_distancia = 0.75 * variacion_demanda
+            kappa = (variacion_distancia / variacion_demanda) \
+                if variacion_demanda > 0 else 0.0
+
+            print(f"   Variación demanda detectada : ±{variacion_demanda*100:.0f}%")
+            print(f"   Variación distancia aplicada: ±{variacion_distancia*100:.0f}%"
+                  f"   (κ = {kappa:.2f})")
+            print(f"   {'─'*58}")
+            print(f"   {'Escenario':<24} {'f_dem':<8} {'ζ^s (f_dist)':<12}")
+            print(f"   {'─'*58}")
+
+            for i, esc in enumerate(escenarios_pis):
+                s_id = esc.get('id', i)
+                f_dem = factores_demanda[i]
+                if 'factor_distancia' in esc:
+                    f_dist = float(esc['factor_distancia'])
+                elif correlacion_dist_demanda == 'positiva':
+                    f_dist = 1.0 + (f_dem - 1.0) * kappa
+                elif correlacion_dist_demanda == 'negativa':
+                    f_dist = 1.0 - (f_dem - 1.0) * kappa
+                else:  # independiente
+                    f_dist = 1.0
+                self.factores_distancia_escenarios[s_id] = f_dist
+                desc = str(esc.get('desc', esc.get('nombre', f's_{s_id}')))[:24]
+                print(f"   {desc:<24} {f_dem:<8.2f} {f_dist:<12.3f}")
+            print(f"   {'─'*58}")
+
+        # ── ζ_max global: peor escenario, incluyendo el nominal (ζ ≥ 1) ──
+        candidatos = list(self.factores_distancia_escenarios.values())
+        if self.zeta_max_por_ruta:
+            candidatos += list(self.zeta_max_por_ruta.values())
+        self.zeta_max = max([1.0] + candidatos)
+        self.caja_anclada = True
+
+        modo = ('por_ruta' if self.zeta_max_por_ruta else 'global')
+        print(f"\n   ✅ Caja anclada ({modo}).  ζ_max = {self.zeta_max:.3f}"
+              f"   →  equivale a ρ_duración = {self.zeta_max - 1.0:.3f}")
+        print("   (El ρ_duración del formulario queda como respaldo; "
+              "no se usa mientras la caja esté anclada.)")
+        print("═" * 75)
+
+        return {
+            'zeta_max': self.zeta_max,
+            'factores': dict(self.factores_distancia_escenarios),
+            'zeta_max_por_ruta': dict(self.zeta_max_por_ruta),
+            'modo': modo,
+        }
 
     # ----------------------------------------------------------------------
     # Construcción de parámetros robustos
@@ -327,18 +524,38 @@ class PII_Flota_Asig_Robusta(_BaseSolverPIID):
         rho_d = float(self.params_robustos.get("rho_duracion", 0.0))
         rho_r = float(self.params_robustos.get("rho_reposicion", rho_d))
 
+        # 🆕 v3.2 — Factor de protección por ruta:
+        #    · Caja ANCLADA a escenarios de PI^S (Tutora Principal): cada
+        #      ruta se protege a su peor escenario, ζ_r^max (o ζ_max global).
+        #      Solo el SOPORTE del ensemble; sin probabilidades.
+        #    · Sin anclaje: comportamiento heredado (1 + ρ_duración).
+        def _factor_proteccion(r: Any) -> float:
+            if self.caja_anclada:
+                return float(self.zeta_max_por_ruta.get(r, self.zeta_max or 1.0))
+            return 1.0 + rho_d
+
+        factor_repos = (float(self.zeta_max or 1.0)
+                        if self.caja_anclada else (1.0 + rho_r))
+
         print("\n" + "="*80)
         print("🛡️  CONSTRUYENDO PARÁMETROS ROBUSTOS DEL PROBLEMA II^R")
         print("="*80)
-        print(f"   ρ_duración   = {rho_d:.3f}")
-        print(f"   ρ_reposición = {rho_r:.3f}")
+        if self.caja_anclada:
+            modo = 'por ruta' if self.zeta_max_por_ruta else 'global'
+            print(f"   🔗 Caja ANCLADA a escenarios de PI^S ({modo}) — "
+                  f"sin probabilidades")
+            print(f"   ζ_max        = {float(self.zeta_max or 1.0):.3f}"
+                  f"   (ρ_duración del formulario en respaldo: {rho_d:.3f})")
+        else:
+            print(f"   ρ_duración   = {rho_d:.3f}")
+        print(f"   Factor reposición = {factor_repos:.3f}")
 
         # Duraciones robustas (default)
         self.duraciones_robustas = {}
         for r, dur_nom in self.duraciones_rutas.items():
             if dur_nom < 0:
                 raise ValueError(f"Duración nominal negativa en ruta {r}: {dur_nom}")
-            dur_rob = max(1, int(np.ceil((1.0 + rho_d) * dur_nom)))
+            dur_rob = max(1, int(np.ceil(round(_factor_proteccion(r) * dur_nom, 9))))
             self.duraciones_robustas[r] = dur_rob
 
         # ═══════════════════════════════════════════════════════════════════════
@@ -349,14 +566,15 @@ class PII_Flota_Asig_Robusta(_BaseSolverPIID):
         self.duraciones_sin_regreso_robustas = {}
         
         for r in self.duraciones_rutas.keys():
+            f_r = _factor_proteccion(r)
             # Duración con regreso (si existe, sino usar default)
             dur_con = self.duraciones_con_regreso.get(r, self.duraciones_rutas.get(r, 1))
-            dur_con_rob = max(1, int(np.ceil((1.0 + rho_d) * dur_con)))
+            dur_con_rob = max(1, int(np.ceil(round(f_r * dur_con, 9))))
             self.duraciones_con_regreso_robustas[r] = dur_con_rob
             
             # Duración sin regreso (si existe, sino usar default)
             dur_sin = self.duraciones_sin_regreso.get(r, self.duraciones_rutas.get(r, 1))
-            dur_sin_rob = max(1, int(np.ceil((1.0 + rho_d) * dur_sin)))
+            dur_sin_rob = max(1, int(np.ceil(round(f_r * dur_sin, 9))))
             self.duraciones_sin_regreso_robustas[r] = dur_sin_rob
         
         print(f"\n   📊 DURACIONES ROBUSTAS CON/SIN REGRESO:")
@@ -379,7 +597,7 @@ class PII_Flota_Asig_Robusta(_BaseSolverPIID):
                     raise ValueError(
                         f"Tiempo de reposicionamiento negativo para ({r1},{r2}): {t_nom}"
                     )
-                t_rob = int(np.ceil((1.0 + rho_r) * t_nom))
+                t_rob = int(np.ceil(round(factor_repos * t_nom, 9)))
                 self.reposicion_robusta[(r1, r2)] = t_rob
 
         # Estadísticas
@@ -406,6 +624,71 @@ class PII_Flota_Asig_Robusta(_BaseSolverPIID):
                 print(f"      Máx robusto      : {rob.max():.0f} units")
 
         print("\n   ✅ Parámetros robustos construidos correctamente.\n")
+
+    # ----------------------------------------------------------------------
+    # 🆕 v-2026-10b: coherencia de la capa DJO con el modelo P_II^R
+    # ----------------------------------------------------------------------
+    def _calcular_K_dinamico(self, V):
+        """K_max es parámetro del modelo (R10): la capa DJO NO puede excederlo.
+
+        La heurística 'salomónica' de la base sube K por encima del máximo de
+        viajes fijado por vehículo; luego el programador analítico trunca esos
+        slots, pero sus familias seguían contadas como evacuadas (viajes sin
+        tiempo). Aquí K se acota por min(K_global, min_v K_v).
+        """
+        try:
+            K = super()._calcular_K_dinamico(V)
+        except AttributeError:
+            K = int(self.params.get('max_trips_per_vehicle', 10))
+        topes = [int(self.params.get('max_trips_per_vehicle', K))]
+        for v in V:
+            kv = v.get('max_trips', v.get('max_viajes', None))
+            try:
+                if kv is not None and int(kv) > 0:
+                    topes.append(int(kv))
+            except (TypeError, ValueError):
+                pass
+        K_tope = max(1, min(topes))
+        if K > K_tope:
+            print(f"   🔒 K acotado a K_max={K_tope} (la base proponía K={K}); "
+                  f"R10 del modelo se respeta")
+            K = K_tope
+        return K
+
+    def _scheduling_analitico_vehiculo(self, vid, W_sol, F_sol, K_o):
+        """Tiempos del plan con las duraciones ROBUSTAS del modelo (Ec. R5-Rob).
+
+        La base DJO recalcula cada viaje con la velocidad propia del vehículo y
+        la carga real, ignorando τ_r^rob. Aquí la duración del viaje k es
+        max_{r ∈ viaje k} τ_r^rob (con regreso; sin regreso en el último viaje
+        de un vehículo que no retorna), con τ_r^rob = ⌈(1+ρ_τ)·τ̄_r⌉ y τ̄_r la
+        duración de referencia a v^med (misma base que el ARO).
+        """
+        sched = super()._scheduling_analitico_vehiculo(vid, W_sol, F_sol, K_o)
+        dur_con = getattr(self, 'duraciones_con_regreso', None) or self.duraciones_rutas
+        dur_sin = getattr(self, 'duraciones_sin_regreso', None) or dur_con
+        ret = self.retorna_origen.get(vid, True) if hasattr(self, 'retorna_origen') else True
+        viajes = sched.get('viajes', [])
+        t_actual, progs, truncados = 0, [], int(sched.get('truncados', 0))
+        for i, vj in enumerate(viajes):
+            ultimo = (i == len(viajes) - 1)
+            tabla = dur_sin if (ultimo and not ret) else dur_con
+            durs = [int(tabla.get(r, self.duraciones_rutas.get(r, 0))) for r in vj['rutas']]
+            dur = max(durs) if durs else int(vj['duracion'])
+            if t_actual + dur > self.max_time_units:
+                truncados += 1
+                continue
+            nv = dict(vj)
+            nv.update({'duracion': dur, 'T_inicio': t_actual, 'T_fin': t_actual + dur,
+                       'es_ultimo_viaje': False})
+            progs.append(nv)
+            t_actual += dur
+        if progs:
+            progs[-1]['es_ultimo_viaje'] = True
+        if truncados:
+            print(f"   🔴 {vid}: {truncados} viaje(s) no caben en el horizonte con τ^rob")
+        return {'makespan': progs[-1]['T_fin'] if progs else 0,
+                'viajes': progs, 'truncados': truncados}
 
     # ----------------------------------------------------------------------
     # Resolución del scheduling en modo robusto
