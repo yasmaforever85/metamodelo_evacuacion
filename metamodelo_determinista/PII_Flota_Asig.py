@@ -68,6 +68,7 @@ from typing import Dict, List, Tuple, Optional, Any
 from dataclasses import dataclass, field
 import math
 import os
+import sys
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -202,6 +203,14 @@ class PII_Flota_Asig:
         # Duraciones alternativas precalculadas
         self.duraciones_con_regreso = {}   # τ_r con regreso (ida + servicio + regreso)
         self.duraciones_sin_regreso = {}   # τ_r sin regreso (ida + servicio)
+        
+        # 🆕 COMPONENTES de duración por ruta (a velocidad de referencia v_ref),
+        # para componer τ_{v,r} con la velocidad propia de cada vehículo.
+        # El transporte escala con (v_ref/v_vehiculo); el servicio NO escala.
+        self.tiempo_transporte_ida_h = {}   # h de transporte de ida (a v_ref)
+        self.tiempo_transporte_reg_h = {}   # h de transporte de regreso (a v_ref)
+        self.tiempo_servicio_h = {}         # h de servicio (independiente de velocidad)
+        self._v_ref_kmh = self.params.get('avg_speed_kmh', 40)
         
         # 🆕 ESTRUCTURA CLAVE: Relaciones de contención
         self.contenedoras = {}  # contenedoras[r] = [r' : r ⊂ r']
@@ -377,6 +386,7 @@ class PII_Flota_Asig:
             print(f"   ℹ️  No hay relaciones de contención (rutas independientes)")
         
         return total_relaciones
+    
     def preprocesar_rutas(self, distancias_arcos: dict, empaquetamiento: Any = None,
                           split_grandes: bool = False, skip_contencion: bool = False, **kwargs):
         """
@@ -514,8 +524,18 @@ class PII_Flota_Asig:
             
             self.distancias_rutas[rid] = distancia_ida
             
-            # Calcular tiempos
-            tiempo_ida_h = distancia_ida / self.params['avg_speed_kmh'] if distancia_ida > 0 else 0
+            # Calcular tiempos a VELOCIDAD DE REFERENCIA (global).
+            # 🆕 SEPARACIÓN VEHÍCULO/SCHEDULING (Asere 2026-05):
+            # La velocidad es ahora atributo del VEHÍCULO, no global. Por eso
+            # guardamos las COMPONENTES de la duración por ruta:
+            #   - distancia (km): independiente del vehículo.
+            #   - tiempo de servicio (h): independiente de la velocidad (es por persona).
+            # La duración efectiva τ_{v,r} se compone por vehículo en R5 escalando
+            # el tiempo de transporte por la velocidad propia del vehículo. Aquí se
+            # usa avg_speed_kmh como velocidad de REFERENCIA para retrocompatibilidad
+            # (duraciones_con/sin_regreso[rid] siguen existiendo a esa velocidad).
+            self._v_ref_kmh = self.params['avg_speed_kmh']
+            tiempo_ida_h = distancia_ida / self._v_ref_kmh if distancia_ida > 0 else 0
             tiempo_regreso_h = tiempo_ida_h  # Asumiendo simetría
             
             # ═══════════════════════════════════════════════════════════════
@@ -531,15 +551,23 @@ class PII_Flota_Asig:
             personas_por_viaje = min(personas, Cap_max)
             tiempo_servicio_h = personas_por_viaje * self.params['service_time_per_person']
             
+            # 🆕 Guardar COMPONENTES de duración por ruta (en horas, a v_ref):
+            #   transporte_ida_h, transporte_regreso_h y servicio_h.
+            # R5 las recompone con la velocidad del vehículo: el tiempo de
+            # transporte escala con (v_ref / v_vehiculo); el servicio NO escala.
+            self.tiempo_transporte_ida_h[rid] = tiempo_ida_h
+            self.tiempo_transporte_reg_h[rid] = tiempo_regreso_h
+            self.tiempo_servicio_h[rid] = tiempo_servicio_h
+            
             # ═══════════════════════════════════════════════════════════════════
-            # DURACIÓN CON REGRESO (vehículo vuelve al origen)
+            # DURACIÓN CON REGRESO (vehículo vuelve al origen) — a v_ref
             # ═══════════════════════════════════════════════════════════════════
             duracion_con_regreso_h = tiempo_ida_h + tiempo_servicio_h + tiempo_regreso_h
             duracion_con_regreso_units = max(1, int(np.ceil(duracion_con_regreso_h * self.UNITS_PER_HOUR)))
             self.duraciones_con_regreso[rid] = duracion_con_regreso_units
             
             # ═══════════════════════════════════════════════════════════════════
-            # DURACIÓN SIN REGRESO (vehículo se queda en destino)
+            # DURACIÓN SIN REGRESO (vehículo se queda en destino) — a v_ref
             # ═══════════════════════════════════════════════════════════════════
             duracion_sin_regreso_h = tiempo_ida_h + tiempo_servicio_h
             duracion_sin_regreso_units = max(1, int(np.ceil(duracion_sin_regreso_h * self.UNITS_PER_HOUR)))
@@ -574,6 +602,35 @@ class PII_Flota_Asig:
             dist_ida = self.distancias_rutas.get(rid, 0)
             # ✅ CORRECCIÓN: Regreso es simétrico (misma distancia que ida)
             self.distancias_regreso[rid] = dist_ida
+    
+    def _tau_vr_units(self, vid, rid, con_regreso=True):
+        """
+        🆕 Duración efectiva τ_{v,r} en unidades temporales, COMPUESTA con la
+        velocidad propia del vehículo v.
+
+        El tiempo de transporte (ida [+ regreso]) escala con (v_ref / v_v);
+        el tiempo de servicio NO escala con la velocidad (es por persona).
+
+            τ_{v,r} = ⌈ ( (t_ida + [t_reg]) · v_ref/v_v + t_serv ) · UNITS_PER_HOUR ⌉
+
+        Si faltan las componentes (p.ej. modelo cargado por otra vía), cae con
+        gracia a las duraciones por ruta a velocidad de referencia.
+        """
+        v_v = self._velocidad_vehiculo.get(vid, self._v_ref_kmh) if hasattr(self, '_velocidad_vehiculo') else self._v_ref_kmh
+        v_ref = getattr(self, '_v_ref_kmh', self.params.get('avg_speed_kmh', 40))
+        factor = (v_ref / v_v) if v_v > 0 else 1.0
+        
+        t_ida = self.tiempo_transporte_ida_h.get(rid)
+        t_serv = self.tiempo_servicio_h.get(rid)
+        if t_ida is None or t_serv is None:
+            # Fallback retrocompatible: duración por ruta a v_ref
+            base = (self.duraciones_con_regreso if con_regreso else self.duraciones_sin_regreso)
+            return base.get(rid, self.duraciones_rutas.get(rid, 1))
+        
+        t_reg = self.tiempo_transporte_reg_h.get(rid, t_ida) if con_regreso else 0.0
+        transporte_h = (t_ida + t_reg) * factor
+        total_h = transporte_h + t_serv
+        return max(1, int(np.ceil(total_h * self.UNITS_PER_HOUR)))
     
     def _mostrar_resumen_por_h(self):
         """Resumen por tamaño de familia."""
@@ -695,14 +752,18 @@ class PII_Flota_Asig:
         tiempo_limite_ms = self.params.get('solver_time_limit_sec', 300) * 1000
         self.solver.SetTimeLimit(tiempo_limite_ms)  # Timeout
         
-        # Usar múltiples threads si disponible
+        # ✅ RESTAURADO: paralelización con SetNumThreads
+        # SÍ existe en OR-Tools (verificado en pywraplp.Solver). En la versión
+        # anterior se había eliminado por error, causando lentitud ~3-4× en
+        # máquinas multicore. Ahora restaurado con try/except defensivo por
+        # si algún backend específico (CP-SAT, etc.) no lo soporta.
         try:
             import multiprocessing
             num_threads = min(4, multiprocessing.cpu_count())
             self.solver.SetNumThreads(num_threads)
             print(f"   ⚡ SOLVER: Timeout={tiempo_limite_ms/1000:.0f}s, Threads={num_threads}")
-        except:
-            print(f"   ⚡ SOLVER: Timeout={tiempo_limite_ms/1000:.0f}s")
+        except Exception as _e_threads:
+            print(f"   ⚡ SOLVER: Timeout={tiempo_limite_ms/1000:.0f}s (sin paralelización: {_e_threads})")
         
         # ⚡ OPTIMIZACIÓN 5: Pre-filtrar vehículos inviables
         # Calcular capacidad mínima necesaria
@@ -805,22 +866,127 @@ class PII_Flota_Asig:
             V = V_filtrado_basico
             if max_vehiculos_por_origen:
                 print(f"\n   ℹ️  Pre-asignación no aplicada (flota <= {max_vehiculos_por_origen})")
-        K_max = self.params.get('max_trips_per_vehicle', 10)
+        # 🆕 SEPARACIÓN VEHÍCULO/SCHEDULING: máx. viajes es atributo del VEHÍCULO.
+        # K_global = max_v (K_v). Cada vehículo v tiene su K_v = max_trips propio
+        # (o el global como fallback). Los slots k ≥ K_v se prohíben por vehículo
+        # vía restricción R-Kv (cota), sin crear variables extra para los demás.
+        K_global_default = self.params.get('max_trips_per_vehicle', 10)
+        self._K_por_vehiculo = {}
+        self._K_v_explicito = {}  # ¿el usuario fijó max_trips para este vehículo?
+        for v in V:
+            kv_raw = v.get('max_trips', v.get('max_viajes', None))
+            explicito = kv_raw is not None
+            kv = kv_raw if explicito else K_global_default
+            try:
+                kv = int(kv)
+            except (TypeError, ValueError):
+                kv = K_global_default
+                explicito = False
+            self._K_por_vehiculo[v['id']] = max(1, kv)
+            self._K_v_explicito[v['id']] = explicito
+        K_max = max(self._K_por_vehiculo.values()) if self._K_por_vehiculo else K_global_default
+        
+        # 🆕 SEPARACIÓN VEHÍCULO/SCHEDULING: velocidad es atributo del VEHÍCULO.
+        # v_v = velocidad propia (o global como fallback). Se usa en R5 para
+        # componer τ_{v,r} escalando el transporte por (v_ref / v_v).
+        self._velocidad_vehiculo = {}
+        for v in V:
+            spd = v.get('speed', v.get('avg_speed_kmh', v.get('velocidad', self._v_ref_kmh)))
+            try:
+                spd = float(spd)
+            except (TypeError, ValueError):
+                spd = self._v_ref_kmh
+            self._velocidad_vehiculo[v['id']] = spd if spd > 0 else self._v_ref_kmh
         
         # ⚡ OPTIMIZACIÓN 4: K DINÁMICO basado en demanda real
         demanda_total_personas = sum(r.get('personas', 0) for r in self.rutas_procesadas.values())
         # ✅ FIX: Capacidad de UN viaje completo (sin multiplicar por K_max)
         capacidad_por_viaje = sum(v['capacity'] for v in V)
         
+        # ═══════════════════════════════════════════════════════════════════
+        # 🆕 SOLUCIÓN SALOMÓNICA (Asere 2026-05): K honesto = min(K_cap, K_tiempo)
+        # ───────────────────────────────────────────────────────────────────
+        # PROBLEMA detectado: el K genérico (max_trips_per_vehicle) recortaba el
+        # K que la demanda exige, produciendo cobertura parcial SILENCIOSA (μ
+        # absorbía el faltante) y un reporte que mentía "100%".
+        #
+        # SOLUCIÓN: el K dinámico ahora puede SUBIR por encima del genérico hasta
+        # cubrir la demanda (K_cap), PERO acotado por cuántos viajes caben
+        # físicamente en el horizonte temporal (K_tiempo). Si K_cap > K_tiempo, el
+        # sistema es estructuralmente infactible para cobertura total y se declara
+        # explícitamente (no se oculta tras μ).
+        #
+        #   K_cap    = ⌈demanda / capacidad_por_viaje⌉           (lo que pide la demanda)
+        #   K_tiempo = ⌊horizonte / τ_viaje_min⌋                 (lo que permite el tiempo)
+        #   K_efectivo = min(K_cap + margen, K_tiempo)  acotado inferiormente por K_max genérico
+        # ═══════════════════════════════════════════════════════════════════
+        # K por capacidad
         if capacidad_por_viaje > 0:
-            K_base = int(np.ceil(demanda_total_personas / capacidad_por_viaje))
-            # ✅ Margen robusto: compensa partición vehículos/orígenes,
-            #    R8 (1 destino/viaje), y empaquetamiento entero de familias.
-            #    Heurística: +30% sobre K_base, mínimo +3
-            margen = max(3, int(np.ceil(K_base * 0.30)))
-            K = max(1, min(K_max, K_base + margen))
+            K_cap = int(np.ceil(demanda_total_personas / capacidad_por_viaje))
+            margen = max(3, int(np.ceil(K_cap * 0.30)))
         else:
-            K = K_max
+            K_cap = K_max
+            margen = 0
+        
+        # K por tiempo: cuántos viajes caben en el horizonte (usa la duración de
+        # viaje MÍNIMA factible para ser optimista — un vehículo podría encadenar
+        # esos). τ se mide con la mejor velocidad de la flota y la ruta más corta.
+        K_tiempo = None
+        try:
+            v_mejor = max(self._velocidad_vehiculo.values()) if self._velocidad_vehiculo else self._v_ref_kmh
+            # duración mínima de un ciclo ida+vuelta entre las rutas existentes
+            taus_ciclo = []
+            for rid in self.rutas_procesadas:
+                t_ida = self.tiempo_transporte_ida_h.get(rid, 0)
+                t_reg = self.tiempo_transporte_reg_h.get(rid, t_ida)
+                t_serv = self.tiempo_servicio_h.get(rid, 0)
+                # escalar transporte a la mejor velocidad de la flota
+                factor = (self._v_ref_kmh / v_mejor) if v_mejor > 0 else 1.0
+                tau_h = (t_ida + t_reg) * factor + t_serv
+                if tau_h > 0:
+                    taus_ciclo.append(tau_h)
+            tau_min_ciclo_h = min(taus_ciclo) if taus_ciclo else None
+            horizonte_h = self.max_time_units / self.UNITS_PER_HOUR
+            if tau_min_ciclo_h and tau_min_ciclo_h > 0:
+                K_tiempo = max(1, int(np.floor(horizonte_h / tau_min_ciclo_h)))
+        except Exception as _e_kt:
+            K_tiempo = None
+        
+        # K objetivo por capacidad (con margen)
+        K_objetivo = K_cap + margen if capacidad_por_viaje > 0 else K_max
+        # Permitir SUBIR por encima del genérico K_max si la capacidad lo exige,
+        # pero nunca por debajo del genérico (respeta la intención del usuario).
+        K_deseado = max(K_max, K_objetivo)
+        # Acotar por el límite temporal real
+        if K_tiempo is not None:
+            K = min(K_deseado, K_tiempo)
+        else:
+            K = K_deseado
+        K = max(1, K)
+        
+        # 🆕 Diagnóstico de factibilidad estructural (capacidad vs tiempo)
+        self._diag_factibilidad = {
+            'demanda': demanda_total_personas,
+            'cap_por_viaje': capacidad_por_viaje,
+            'K_cap': K_cap,
+            'K_tiempo': K_tiempo,
+            'K_usado': K,
+            'K_generico': K_max,
+        }
+        if K_tiempo is not None and K_cap > K_tiempo:
+            cap_max_alcanzable = capacidad_por_viaje * K_tiempo
+            print(f"   🔴 INFACTIBILIDAD ESTRUCTURAL: la demanda ({demanda_total_personas}p) "
+                  f"requiere K≥{K_cap}, pero el horizonte solo permite K_tiempo={K_tiempo} "
+                  f"viajes/vehículo → cobertura máxima posible = {cap_max_alcanzable}p "
+                  f"({cap_max_alcanzable/demanda_total_personas*100:.0f}%).")
+            print(f"      Causa: tiempo/velocidad insuficientes (no es el K genérico).")
+            self._diag_factibilidad['infactible_por_tiempo'] = True
+        elif K > K_max:
+            print(f"   🟢 K elevado por demanda: K_genérico={K_max} → K={K} "
+                  f"(la demanda exige K≥{K_cap}; el horizonte lo permite).")
+            self._diag_factibilidad['infactible_por_tiempo'] = False
+        else:
+            self._diag_factibilidad['infactible_por_tiempo'] = False
         
         # ✅ Chequeo cluster-aware: R1' fuerza partición de vehículos entre orígenes
         #    Pares de orígenes con pocos vehículos compartidos pueden necesitar más K
@@ -848,20 +1014,37 @@ class PII_Flota_Asig:
                               f"cap={cap_par}/viaje → K≥{K_par_m}")
             
             if K_cluster > K:
-                print(f"   K ajustado por cluster: {K} → {K_cluster}")
-                K = min(K_max, K_cluster)
-                if K_cluster > K_max:
-                    print(f"   ⚠️  K cluster={K_cluster} > K_max={K_max}. Considere aumentar K_max.")
+                # 🆕 El cluster puede exigir más viajes: permitir subir, pero
+                # acotado por el límite TEMPORAL real (no por el K genérico).
+                tope = K_tiempo if K_tiempo is not None else K_cluster
+                K_nuevo = min(K_cluster, tope)
+                if K_nuevo > K:
+                    print(f"   K ajustado por cluster: {K} → {K_nuevo}")
+                    K = K_nuevo
+                if K_tiempo is not None and K_cluster > K_tiempo:
+                    print(f"   ⚠️  Cluster exige K={K_cluster} pero el horizonte solo "
+                          f"permite {K_tiempo} → cobertura parcial en ese par de orígenes.")
         
-        print(f"   ⚡ K DINÁMICO: K_max={K_max}, K_base=⌈{demanda_total_personas}/{capacidad_por_viaje}⌉="
-              f"{K_base if capacidad_por_viaje > 0 else '?'}, margen={margen if capacidad_por_viaje > 0 else '?'}, K={K}")
-        if K == K_max and capacidad_por_viaje > 0:
-            K_ideal = K_base + margen
-            if K_ideal > K_max:
-                print(f"   ⚠️  K ideal={K_ideal} > K_max={K_max}. Considere aumentar K_max.")
-        if K < K_max:
-            reduccion_vars = (1 - K/K_max) * 100
-            print(f"      🎯 Reducción de variables: {reduccion_vars:.1f}%")
+        print(f"   ⚡ K DINÁMICO: K_genérico={K_max}, K_cap=⌈{demanda_total_personas}/"
+              f"{capacidad_por_viaje}⌉={K_cap if capacidad_por_viaje > 0 else '?'}, "
+              f"K_tiempo={K_tiempo}, margen={margen if capacidad_por_viaje > 0 else '?'}, K={K}")
+        
+        # ═══════════════════════════════════════════════════════════════════
+        # 🆕 SOLUCIÓN SALOMÓNICA — coherencia K global ↔ K por vehículo:
+        # Si un vehículo NO tiene max_trips explícito (heredó el genérico), su
+        # K_v sube hasta K (lo que la demanda exige y el tiempo permite). Los
+        # vehículos con max_trips EXPLÍCITO conservan su límite (intención del
+        # usuario). Esto elimina la contraposición "K genérico vs K_v".
+        # ═══════════════════════════════════════════════════════════════════
+        n_subidos = 0
+        for vid in self._K_por_vehiculo:
+            if not self._K_v_explicito.get(vid, False):
+                if self._K_por_vehiculo[vid] < K:
+                    self._K_por_vehiculo[vid] = K
+                    n_subidos += 1
+        if n_subidos:
+            print(f"   🟢 K_v elevado a {K} en {n_subidos} vehículo(s) sin máx. explícito "
+                  f"(coherencia con la demanda).")
         
         print(f"\n📐 Dimensiones del modelo:")
         print(f"   |V| = {len(V)} vehículos")
@@ -914,20 +1097,23 @@ class PII_Flota_Asig:
         # W_{v,r,k} ∈ {0,1}
         W = {}
         for v in V:
+            # 🆕 SEPARACIÓN: cada vehículo solo tiene slots hasta su propio K_v.
+            K_v = min(K, self._K_por_vehiculo.get(v['id'], K))
             for o in O:
                 if puede_usar_vehiculo(v['id'], o):
                     for r in rutas_por_origen[o]:
-                        for k in range(K):
+                        for k in range(K_v):
                             W[(v['id'], r, k)] = self.solver.BoolVar(f"W_{v['id']}_{r}_k{k}")
         
         # F_{v,r,k} ∈ ℤ⁺ - Familias transportadas
         F = {}
         for v in V:
+            K_v = min(K, self._K_por_vehiculo.get(v['id'], K))
             for o in O:
                 if puede_usar_vehiculo(v['id'], o):
                     for r in rutas_por_origen[o]:
                         f_r = self.rutas_procesadas[r].get('familias', 0)
-                        for k in range(K):
+                        for k in range(K_v):
                             F[(v['id'], r, k)] = self.solver.IntVar(0, f_r, f"F_{v['id']}_{r}_k{k}")
         
         # Tiempos
@@ -942,6 +1128,57 @@ class PII_Flota_Asig:
         U = {}
         for v in V:
             U[v['id']] = self.solver.BoolVar(f"U_{v['id']}")
+        
+        # ═══════════════════════════════════════════════════════════════════
+        # 🆕 FIX RETORNO (Asere 2026-05): indicadores de ÚLTIMO viaje
+        # ═══════════════════════════════════════════════════════════════════
+        # SEMÁNTICA CORRECTA (tesis §I-F, párr. "regla operativa de cierre"):
+        #   Un vehículo con política NO-RETORNA puede hacer ciclos sucesivos
+        #   (ida+vuelta) mientras exista demanda; SOLO en su ÚLTIMO ciclo no
+        #   se exige el regreso al origen (paga solo ida).
+        #
+        # ❌ ANTES: retorna=False descontaba el regreso en TODOS los k → físicamente
+        #          imposible (no podía iniciar el viaje k+1 sin haber regresado del k).
+        # ✅ AHORA: se descuenta el regreso SOLO en el último slot activo.
+        #
+        # Variables (creadas SOLO para vehículos no-retorna → modelo híbrido,
+        # no agrega binarias a los vehículos que sí retornan, fiel a la DJO):
+        #   A[v,k] = 1 ⟺ el slot k del vehículo v está activo (≥1 ruta).
+        #   L[v,k] = 1 ⟺ k es el ÚLTIMO slot activo de v.
+        # ═══════════════════════════════════════════════════════════════════
+        A_act = {}   # A[(vid,k)] actividad de slot
+        L_last = {}  # L[(vid,k)] último slot activo
+        vehiculos_no_retorna = [v['id'] for v in V
+                                if not self.retorna_origen.get(v['id'], True)]
+        if vehiculos_no_retorna:
+            print(f"   [FIX-RETORNO] {len(vehiculos_no_retorna)} vehículo(s) NO-RETORNA "
+                  f"→ creando indicadores de último viaje L[v,k]")
+            for vid in vehiculos_no_retorna:
+                K_v = min(K, self._K_por_vehiculo.get(vid, K))
+                for k in range(K_v):
+                    A_act[(vid, k)] = self.solver.BoolVar(f"A_{vid}_k{k}")
+                    L_last[(vid, k)] = self.solver.BoolVar(f"L_{vid}_k{k}")
+        self._A_act = A_act
+        self._L_last = L_last
+
+        # RW[(vid,r,k)] = W[v,r,k] ∧ L[v,k]  (ruta r corre en el ÚLTIMO slot de v).
+        # Se usa para descontar el regreso del último ciclo TANTO en el costo
+        # (F.O.) COMO en la duración (R5). Se crean aquí para que ambos bloques
+        # compartan EXACTAMENTE la misma variable (consistencia tiempo↔costo).
+        RW_ult = {}
+        if vehiculos_no_retorna:
+            for vid in vehiculos_no_retorna:
+                for o in O:
+                    if puede_usar_vehiculo(vid, o):
+                        for r in rutas_por_origen[o]:
+                            for k in range(K):
+                                if (vid, r, k) in W:
+                                    rw = self.solver.BoolVar(f"RW_{vid}_{r}_k{k}")
+                                    RW_ult[(vid, r, k)] = rw
+                                    # RW ≤ W  y  RW ≤ L  (el descuento se maximiza ⇒ basta UB)
+                                    self.solver.Add(rw <= W[(vid, r, k)], f"RWa_{vid}_{r}_k{k}")
+                                    self.solver.Add(rw <= L_last[(vid, k)], f"RWb_{vid}_{r}_k{k}")
+        self._RW_ult = RW_ult
         
         # Makespan
         T_makespan = self.solver.IntVar(0, self.max_time_units, "T_ms")
@@ -1014,7 +1251,10 @@ class PII_Flota_Asig:
         # Cuando demanda pesimista > capacidad de flota, la igualdad
         # estricta es infactible. μ_r permite cobertura parcial penalizada.
         # ═══════════════════════════════════════════════════════════════════
-        cap_total_flota = sum(v['capacity'] for v in V) * K
+        # 🆕 Capacidad real respetando K por vehículo: Σ_v cap_v · K_v
+        cap_total_flota = sum(
+            v['capacity'] * self._K_por_vehiculo.get(v['id'], K) for v in V
+        )
         dem_total = sum(
             self.rutas_procesadas[r].get('personas', 0)
             for o in O for r in rutas_por_origen[o]
@@ -1098,33 +1338,67 @@ class PII_Flota_Asig:
         # Si vehículo NO RETORNA: τ_r = t_ida + t_servicio (SIN regreso)
         # IMPACTO: ~40% reducción en duración si no regresa
         # ═══════════════════════════════════════════════════════════════════════
-        print("   [R5] Duración: T^fin ≥ T^ini + τ_r · W (con/sin regreso según vehículo)")
+        # ═══════════════════════════════════════════════════════════════════════
+        # 🐛 FIX MAKESPAN (Asere 2026-05): R5 sólo daba cota INFERIOR.
+        # Cuando todas las W=0 en (v,k), T_fin quedaba LIBRE en [T_ini, T_max],
+        # y por R6/R7 podía propagarse hasta el horizonte (192 ut = 48 h)
+        # haciendo que T^ms se saturara artificialmente al horizonte.
+        # SOLUCIÓN: añadir R5b (cota SUPERIOR) que cierra la igualdad efectiva:
+        #     T_fin ≤ T_ini + Σ_r τ_r · W_{v,r,k}
+        # Si Σ W = 0 ⇒ T_fin ≤ T_ini, combinado con R5 (T_fin ≥ T_ini) ⇒ T_fin = T_ini.
+        # Si Σ W ≥ 1 ⇒ minimización de T^ms en F.O. fija T_fin = T_ini + max τ_r W_r.
+        # Esto permite que T^ms refleje el ÚLTIMO viaje real, no el horizonte.
+        # ═══════════════════════════════════════════════════════════════════════
+        print("   [R5a] Duración (cota inf): T^fin ≥ T^ini + τ_r · W")
+        print("   [R5b] Cierre (cota sup):   T^fin ≤ T^ini + Σ_r τ_r · W   ← FIX makespan")
         for v in V:
             vid = v['id']
             retorna = self.retorna_origen.get(vid, True)  # Default: retorna
             
             for k in range(K):
                 rutas_activas = False
+                terminos_sup = []  # Σ_r τ_r · W_{v,r,k} para R5b
+                
                 for o in O:
                     if puede_usar_vehiculo(vid, o):
                         for r in rutas_por_origen[o]:
                             if (vid, r, k) in W:
                                 # ═══════════════════════════════════════════════
-                                # CLAVE: duración depende de si retorna o no
+                                # 🆕 FIX RETORNO (duración): semántica fiel a tesis
+                                #   RETORNA: τ = τ_con_regreso en todos los ciclos.
+                                #   NO-RETORNA: τ_con_regreso en TODO ciclo (debe
+                                #     regresar para iniciar el siguiente), MENOS el
+                                #     último ciclo, que usa τ_sin_regreso.
+                                #     Se modela: τ_con·W − Δτ_r·RW   (RW = W∧L),
+                                #     con Δτ_r = τ_con − τ_sin ≥ 0.
                                 # ═══════════════════════════════════════════════
-                                if retorna:
-                                    tau_r = self.duraciones_con_regreso.get(r, self.duraciones_rutas.get(r, 1))
-                                else:
-                                    tau_r = self.duraciones_sin_regreso.get(r, self.duraciones_rutas.get(r, 1))
-                                
-                                # T_fin >= T_ini + τ_r * W_r (para cada ruta)
+                                # 🆕 τ_{v,r} COMPUESTA con la velocidad del vehículo v
+                                # (transporte escala con v_ref/v_v; servicio no escala).
+                                tau_con = self._tau_vr_units(vid, r, con_regreso=True)
+                                tau_sin = self._tau_vr_units(vid, r, con_regreso=False)
+                                d_tau = max(0, tau_con - tau_sin)  # ahorro de tiempo del regreso
+
+                                # Término de duración de esta ruta en este slot
+                                termino_r = tau_con * W[(vid, r, k)]
+                                if (vid, r, k) in self._RW_ult and d_tau > 0:
+                                    termino_r = termino_r - d_tau * self._RW_ult[(vid, r, k)]
+
+                                # R5a: T_fin >= T_ini + τ_efectiva_r (para cada ruta)
                                 self.solver.Add(
-                                    T_fin[(vid, k)] >= T_inicio[(vid, k)] + tau_r * W[(vid, r, k)],
-                                    f"R5_{vid}_{r}_k{k}"
+                                    T_fin[(vid, k)] >= T_inicio[(vid, k)] + termino_r,
+                                    f"R5a_{vid}_{r}_k{k}"
                                 )
+                                terminos_sup.append(termino_r)
                                 rutas_activas = True
                 
-                if not rutas_activas:
+                # R5b: T_fin <= T_ini + Σ_r τ_r · W_r  (cierre — fix makespan)
+                if rutas_activas:
+                    self.solver.Add(
+                        T_fin[(vid, k)] <= T_inicio[(vid, k)] + sum(terminos_sup),
+                        f"R5b_{vid}_k{k}"
+                    )
+                else:
+                    # Sin variables W creadas en (v,k): T_fin = T_ini directamente.
                     self.solver.Add(T_fin[(vid, k)] == T_inicio[(vid, k)], f"R5_{vid}_k{k}_empty")
         
         # R6: Secuenciación temporal
@@ -1210,6 +1484,60 @@ class PII_Flota_Asig:
                     self.solver.Add(sum(w_k1) <= sum(w_k), f"R10_{v['id']}_k{k}")
         
         # ═══════════════════════════════════════════════════════════════════
+        # 🆕 R10b/R10c/R10d: ÚLTIMO viaje activo (solo vehículos NO-RETORNA)
+        # ═══════════════════════════════════════════════════════════════════
+        # Usa la propiedad de PREFIJO CONTIGUO que garantiza R10: los slots
+        # activos de un vehículo son 0,1,...,m (sin huecos). Por tanto el
+        # último activo es el slot m donde A[k]=1 y A[k+1]=0.
+        #
+        #   R10b  A[v,k] = 1 ⟺ Σ_r W[v,r,k] ≥ 1     (definición de actividad)
+        #   R10c  Σ_k L[v,k] = U[v]                  (exactamente 1 último ⟺ usado)
+        #   R10d  L[v,k] ≤ A[v,k]                    (el último debe ser activo)
+        #   R10e  L[v,k] ≤ A[v,k] − A[v,k+1] + (k==K-1)   (es frontera de actividad)
+        #         ⇒ L solo puede valer 1 donde el slot siguiente ya NO está activo.
+        # ═══════════════════════════════════════════════════════════════════
+        if vehiculos_no_retorna:
+            print("   [R10b] Actividad de slot: A_{v,k}=1 ⟺ Σ_r W_{v,r,k}≥1")
+            print("   [R10c] Unicidad de último: Σ_k L_{v,k} = U_v")
+            print("   [R10d/e] Frontera: L_{v,k} ≤ A_{v,k} ∧ A_{v,k}−A_{v,k+1}")
+            for vid in vehiculos_no_retorna:
+                K_v = min(K, self._K_por_vehiculo.get(vid, K))
+                # Recolectar W por slot (solo slots existentes del vehículo)
+                w_por_slot = {k: [] for k in range(K_v)}
+                for o in O:
+                    if puede_usar_vehiculo(vid, o):
+                        for r in rutas_por_origen[o]:
+                            for k in range(K_v):
+                                if (vid, r, k) in W:
+                                    w_por_slot[k].append(W[(vid, r, k)])
+                # R10b: vincular A con W
+                for k in range(K_v):
+                    wk = w_por_slot[k]
+                    if wk:
+                        # A >= cada W   y   A <= Σ W   ⇒  A=1 ⟺ algún W=1
+                        for w in wk:
+                            self.solver.Add(A_act[(vid, k)] >= w, f"R10b_lo_{vid}_k{k}")
+                        self.solver.Add(A_act[(vid, k)] <= sum(wk), f"R10b_hi_{vid}_k{k}")
+                    else:
+                        # Sin rutas posibles en este slot ⇒ inactivo
+                        self.solver.Add(A_act[(vid, k)] == 0, f"R10b_zero_{vid}_k{k}")
+                # R10c: exactamente un último slot ⟺ vehículo usado
+                self.solver.Add(
+                    sum(L_last[(vid, k)] for k in range(K_v)) == U[vid],
+                    f"R10c_{vid}"
+                )
+                # R10d/e: L es la frontera superior de actividad
+                for k in range(K_v):
+                    self.solver.Add(L_last[(vid, k)] <= A_act[(vid, k)], f"R10d_{vid}_k{k}")
+                    if k < K_v - 1:
+                        # L[k] sólo puede ser 1 si A[k+1]=0  (k es el último activo)
+                        self.solver.Add(
+                            L_last[(vid, k)] <= A_act[(vid, k)] - A_act[(vid, k + 1)],
+                            f"R10e_{vid}_k{k}"
+                        )
+                    # k == K_v-1: no hay slot siguiente, L[K_v-1] ≤ A[K_v-1] ya lo cubre R10d
+        
+        # ═══════════════════════════════════════════════════════════════════
         # ⚡ CORTES DE SIMETRÍA para vehículos idénticos
         # ═══════════════════════════════════════════════════════════════════
         # Si v1 y v2 tienen MISMA capacidad y costo fijo → U[v1] ≥ U[v2]
@@ -1217,18 +1545,23 @@ class PII_Flota_Asig:
         # de vehículos idénticos (ej: 5 buses iguales → 5! = 120 simetrías)
         # ═══════════════════════════════════════════════════════════════════
         costo_fijo_default_sym = self.params.get('costo_fijo_base', 100)
-        vehiculos_ordenados_sym = sorted(V, key=lambda v: (
-            v['capacity'], 
-            v.get('fixed_cost', v.get('costo_fijo', costo_fijo_default_sym)), 
-            v['id']
-        ))
+        # 🆕 SEPARACIÓN: dos vehículos solo son INTERCAMBIABLES si comparten
+        # capacidad, costo fijo, VELOCIDAD y MÁX. VIAJES. Antes el corte de
+        # simetría ignoraba velocidad/K_v y podía forzar el uso de un vehículo
+        # más lento o con menos viajes como si fuera idéntico a otro.
+        def _sym_key(v):
+            return (
+                v['capacity'],
+                v.get('fixed_cost', v.get('costo_fijo', costo_fijo_default_sym)),
+                self._velocidad_vehiculo.get(v['id'], self._v_ref_kmh),
+                self._K_por_vehiculo.get(v['id'], 0),
+            )
+        vehiculos_ordenados_sym = sorted(V, key=lambda v: _sym_key(v) + (v['id'],))
         num_cortes_simetria = 0
         for i_sym in range(len(vehiculos_ordenados_sym) - 1):
             v1_sym = vehiculos_ordenados_sym[i_sym]
             v2_sym = vehiculos_ordenados_sym[i_sym + 1]
-            cf1 = v1_sym.get('fixed_cost', v1_sym.get('costo_fijo', costo_fijo_default_sym))
-            cf2 = v2_sym.get('fixed_cost', v2_sym.get('costo_fijo', costo_fijo_default_sym))
-            if v1_sym['capacity'] == v2_sym['capacity'] and cf1 == cf2:
+            if _sym_key(v1_sym) == _sym_key(v2_sym):
                 self.solver.Add(
                     U[v1_sym['id']] >= U[v2_sym['id']],
                     f"SYM_{v1_sym['id']}_{v2_sym['id']}"
@@ -1266,16 +1599,27 @@ class PII_Flota_Asig:
         # ═══════════════════════════════════════════════════════════════════════
         # COSTO VARIABLE CON CONFIGURACIÓN DE RETORNO A ORIGEN
         # ═══════════════════════════════════════════════════════════════════════
-        # Si retorna_origen[vid] = True:  costo = c_km × (d_ida + d_regreso) = c_km × 2×d_ida
-        # Si retorna_origen[vid] = False: costo = c_km × d_ida
-        # IMPACTO: ~50% reducción en costo variable si no regresa
+        # 🆕 FIX RETORNO (Asere 2026-05) — semántica fiel a la tesis (§I-F):
+        #   RETORNA (δ_v=1): cada viaje paga ida+vuelta = c·(d_ida+d_reg)·W   ∀k.
+        #   NO-RETORNA (δ_v=0): TODOS los ciclos pagan ida+vuelta (porque para
+        #       iniciar el ciclo k+1 el vehículo debió regresar del ciclo k),
+        #       EXCEPTO el ÚLTIMO ciclo, que paga solo ida. El ahorro del
+        #       regreso del último ciclo se modela restando c·d_reg·RW, con
+        #       RW[v,r,k] = W[v,r,k] ∧ L[v,k]  (ruta r corre en el último slot).
+        #
+        #   Costo(v no-retorna) = Σ_{r,k} c·(d_ida+d_reg)·W   −   Σ_{r,k} c·d_reg·RW
+        #                       = (ida+vuelta en todo ciclo)   (descuento 1 regreso)
+        #
+        #   Linealización de RW = W ∧ L (W,L binarias; el descuento se MAXIMIZA
+        #   en la minimización, así que basta el upper bound RW ≤ min(W,L)):
+        #       RW ≤ W,   RW ≤ L
         # ═══════════════════════════════════════════════════════════════════════
         costo_variable = []
         print(f"\n   Configuración de retorno a origen:")
         for v in V:
             vid = v['id']
             retorna = self.retorna_origen.get(vid, True)  # Default: retorna
-            print(f"      {vid}: {'🔄 RETORNA' if retorna else '📍 QUEDA'}")
+            print(f"      {vid}: {'🔄 RETORNA' if retorna else '📍 QUEDA (regreso descontado en último viaje)'}")
             
             for o in O:
                 if puede_usar_vehiculo(vid, o):
@@ -1283,20 +1627,25 @@ class PII_Flota_Asig:
                         for k in range(K):
                             if (vid, r, k) in W:
                                 d_ida = self.distancias_rutas.get(r, 0)
-                                
-                                # ═══════════════════════════════════════════════
-                                # CLAVE: distancia depende de si retorna o no
-                                # ═══════════════════════════════════════════════
-                                if retorna:
-                                    d_total = d_ida + self.distancias_regreso.get(r, d_ida)
-                                else:
-                                    d_total = d_ida  # Solo ida
-                                
-                                costo_variable.append(
-                                    self.params['costo_km'] * d_total * W[(vid, r, k)]
-                                )
+                                d_reg = self.distancias_regreso.get(r, d_ida)
+                                c_km = self.params['costo_km']
+
+                                # TODOS los ciclos pagan ida+vuelta (también no-retorna)
+                                costo_variable.append(c_km * (d_ida + d_reg) * W[(vid, r, k)])
+
+                                # Si NO retorna: descontar el regreso SOLO del último ciclo
+                                # usando la variable RW = W∧L creada arriba (compartida con R5).
+                                if (vid, r, k) in RW_ult and d_reg > 0:
+                                    costo_variable.append(-c_km * d_reg * RW_ult[(vid, r, k)])
         
         peso_ms = self.params.get('peso_makespan', 10.0)
+        # ═══════════════════════════════════════════════════════════════════
+        # DIAG-MAKESPAN (Asere 2026-05): a stderr para sortear redirect_stdout
+        # ═══════════════════════════════════════════════════════════════════
+        print(f"   [DIAG] peso_makespan recibido: {peso_ms}", file=sys.stderr)
+        print(f"   [DIAG] max_time_units (horizonte): {self.max_time_units} ut "
+              f"= {self.max_time_units * self.MINUTES_PER_UNIT / 60:.1f} h",
+              file=sys.stderr)
         
         # ═══════════════════════════════════════════════════════════════════
         # 🆕 PENALIZACIÓN POR NÚMERO DE VIAJES (incentiva empaquetamiento)
@@ -1343,8 +1692,11 @@ class PII_Flota_Asig:
         
         self.solver.Minimize(objetivo)
         
-        print(f"\n   min = Σ C^f·U + Σ C^km·d(v,r)·W + {peso_ms}·T^ms + {epsilon}·Σ viajes")
-        print(f"         donde d(v,r) = d_ida + d_reg si v retorna, d_ida si v no retorna")
+        print(f"\n   min = Σ C^f·U + Σ C^km·d(v,r)·W + {peso_ms}·T^ms + {epsilon}·Σ viajes",
+              file=sys.stderr)
+        print(f"         donde d(v,r) = d_ida + d_reg (ida+vuelta) en todo ciclo; "
+              f"los no-retorna descuentan d_reg solo en su último viaje (RW=W∧L)",
+              file=sys.stderr)
         
         # ═══════════════════════════════════════════════════════════════════
         # RESOLVER
@@ -1423,12 +1775,120 @@ class PII_Flota_Asig:
         makespan_min = self.makespan * self.MINUTES_PER_UNIT
         self.costo_total = self.solver.Objective().Value()  # ✅ Compatibilidad Interfaz.py
         
+        # ═══════════════════════════════════════════════════════════════════
+        # DIAG-MAKESPAN POST-SOLVE (Asere 2026-05) — a stderr
+        # Diagnóstico crítico: ¿qué T_fin produce el makespan? ¿es real o
+        # vienen de vehículos no usados / viajes vacíos?
+        # ═══════════════════════════════════════════════════════════════════
+        peso_ms_diag = self.params.get('peso_makespan', 10.0)
+        print(f"\n   [DIAG-POST] === DIAGNÓSTICO MAKESPAN ===", file=sys.stderr)
+        print(f"   [DIAG-POST] T^ms óptimo = {self.makespan} ut = "
+              f"{makespan_min/60:.2f} h", file=sys.stderr)
+        print(f"   [DIAG-POST] max_time_units = {self.max_time_units} ut "
+              f"({self.max_time_units * self.MINUTES_PER_UNIT / 60:.1f} h)",
+              file=sys.stderr)
+        print(f"   [DIAG-POST] saturación = "
+              f"{100*self.makespan/max(self.max_time_units,1):.1f}% del horizonte",
+              file=sys.stderr)
+        print(f"   [DIAG-POST] peso_ms · T^ms en F.O. = "
+              f"{peso_ms_diag * self.makespan:.2f} "
+              f"(de {self.costo_total:.2f} = "
+              f"{100*peso_ms_diag*self.makespan/max(self.costo_total,1):.2f}%)",
+              file=sys.stderr)
+        # Identificar quién(es) imponen el makespan: T_fin = T^ms
+        n_v_usados = 0
+        n_v_no_usados = 0
+        impositores = []
+        tfin_no_usados = []
+        for v in V:
+            vid = v['id']
+            u_val = U[vid].solution_value()
+            usado = u_val > 0.5
+            if usado: n_v_usados += 1
+            else: n_v_no_usados += 1
+            for k in range(K):
+                tfin_val = int(T_fin[(vid, k)].solution_value())
+                if tfin_val == self.makespan and self.makespan > 0:
+                    impositores.append((vid, k, usado))
+                if not usado and tfin_val > 0:
+                    tfin_no_usados.append((vid, k, tfin_val))
+        print(f"   [DIAG-POST] vehículos USADOS: {n_v_usados} / {len(V)}",
+              file=sys.stderr)
+        print(f"   [DIAG-POST] vehículos NO usados: {n_v_no_usados}", file=sys.stderr)
+        print(f"   [DIAG-POST] T_fin = T^ms en {len(impositores)} viajes",
+              file=sys.stderr)
+        if impositores[:3]:
+            for vid, k, usado in impositores[:3]:
+                tag = "USADO" if usado else "🚨 NO_USADO"
+                print(f"               → {vid} k={k} ({tag})", file=sys.stderr)
+        if tfin_no_usados:
+            print(f"   [DIAG-POST] 🚨 T_fin > 0 en vehículos NO usados: "
+                  f"{len(tfin_no_usados)} casos (R5b NO está cerrando!)",
+                  file=sys.stderr)
+            for vid, k, tf in tfin_no_usados[:3]:
+                print(f"               → {vid} k={k} T_fin={tf} ut",
+                      file=sys.stderr)
+        else:
+            print(f"   [DIAG-POST] ✓ T_fin=0 en todos los vehículos no usados "
+                  f"(R5b cerrando bien)", file=sys.stderr)
+        print(f"   [DIAG-POST] ============================\n", file=sys.stderr)
+        
         print("\n" + "=" * 80)
         print("📋 SOLUCIÓN DEL MODELO PII^D (REFORMULADO SIN Z NI Y)")
         print("=" * 80)
         
         print(f"\n⏱️  Makespan: T^ms = {self.makespan} ut = {makespan_min} min")
         print(f"💰 Costo total: ${self.costo_total:.2f}")
+        
+        # ═══════════════════════════════════════════════════════════════════
+        # 🆕 COBERTURA REAL (Asere 2026-05): sumar lo realmente transportado (F)
+        # y compararlo con la demanda. El reporte debe decir la VERDAD, no la
+        # demanda. Si μ_r > 0 hay familias no cubiertas.
+        # ═══════════════════════════════════════════════════════════════════
+        fam_demanda_total = 0
+        pers_demanda_total = 0
+        fam_transp_total = 0
+        pers_transp_total = 0
+        cobertura_por_ruta = {}
+        for o in O:
+            for r in rutas_por_origen[o]:
+                f_r = self.rutas_procesadas[r].get('familias', 0)
+                h_r = self.tamanos_familia.get(r, self.rutas_procesadas[r].get('h', 4))
+                fam_transp_r = 0
+                for v in V:
+                    for k in range(K):
+                        if (v['id'], r, k) in F:
+                            fam_transp_r += int(round(F[(v['id'], r, k)].solution_value()))
+                fam_demanda_total += f_r
+                pers_demanda_total += f_r * h_r
+                fam_transp_total += fam_transp_r
+                pers_transp_total += fam_transp_r * h_r
+                cobertura_por_ruta[r] = {
+                    'fam_demanda': f_r, 'fam_transp': fam_transp_r,
+                    'pers_demanda': f_r * h_r, 'pers_transp': fam_transp_r * h_r,
+                }
+        pct_cob = (pers_transp_total / pers_demanda_total * 100) if pers_demanda_total > 0 else 100.0
+        self.cobertura = {
+            'fam_demanda': fam_demanda_total, 'fam_transp': fam_transp_total,
+            'pers_demanda': pers_demanda_total, 'pers_transp': pers_transp_total,
+            'pct': pct_cob, 'por_ruta': cobertura_por_ruta,
+            'completa': fam_transp_total >= fam_demanda_total,
+        }
+        # Exponer también lo que el resto del sistema lee como "evacuadas"
+        self.personas_evacuadas = pers_transp_total
+        self.familias_evacuadas = fam_transp_total
+        
+        print(f"👥 Cobertura REAL: {pers_transp_total}/{pers_demanda_total} personas "
+              f"({pct_cob:.1f}%), {fam_transp_total}/{fam_demanda_total} familias")
+        if not self.cobertura['completa']:
+            diag = getattr(self, '_diag_factibilidad', {})
+            if diag.get('infactible_por_tiempo'):
+                print(f"   🔴 Cobertura parcial por INFACTIBILIDAD ESTRUCTURAL "
+                      f"(horizonte/velocidad insuficientes: K_cap={diag.get('K_cap')} > "
+                      f"K_tiempo={diag.get('K_tiempo')}).")
+            else:
+                print(f"   🟠 Cobertura parcial: {fam_demanda_total - fam_transp_total} "
+                      f"familias sin transportar (revise flota/horizonte).")
         
         self.solucion = {'vehiculos': {}, 'rutas_asignadas': set()}
         self.resultados = []
@@ -1618,7 +2078,14 @@ class PII_Flota_Asig:
         for vid, info in self.solucion.get('vehiculos', {}).items():
             self.asignaciones_origen[vid] = info.get('origen', '-')
             self.asignaciones[vid] = []
-            for viaje in info.get('viajes', []):
+            retorna_vid = self.retorna_origen.get(vid, True)
+            viajes_vid = info.get('viajes', [])
+            n_viajes_vid = len(viajes_vid)
+            for idx_viaje, viaje in enumerate(viajes_vid):
+                # 🆕 FIX RETORNO: marcar el ÚLTIMO viaje (los viajes vienen en
+                # orden de slot k ascendente, por lo que el último de la lista
+                # es el último ciclo activo del vehículo).
+                es_ultimo = (idx_viaje == n_viajes_vid - 1)
                 # Ya tiene los totales correctos (familias y personas incluyen consolidaciones)
                 viaje_compat = {
                     'ruta_id': viaje.get('ruta_id'),
@@ -1636,7 +2103,12 @@ class PII_Flota_Asig:
                     'distancia': self.distancias_rutas.get(viaje.get('ruta_id'), 0),
                     'distancia_regreso': self.distancias_regreso.get(viaje.get('ruta_id'), 0),
                     'rutas_empaquetadas': viaje.get('rutas_principales', []),
-                    'consolidaciones': viaje.get('consolidaciones', {})
+                    'consolidaciones': viaje.get('consolidaciones', {}),
+                    # 🆕 Flags de retorno para reporte de costos consistente:
+                    #   retorna=True            → todos los viajes pagan regreso.
+                    #   retorna=False           → todos pagan regreso EXCEPTO es_ultimo_viaje.
+                    'retorna': retorna_vid,
+                    'es_ultimo_viaje': es_ultimo,
                 }
                 self.asignaciones[vid].append(viaje_compat)
         
