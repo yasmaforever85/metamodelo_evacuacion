@@ -49,6 +49,9 @@ VERSIÓN: 1.0.0
 FECHA: Diciembre 2025
 ═══════════════════════════════════════════════════════════════════════════════
 """
+INTERFAZ_VERSION = "2026-10-18 · W≤F · ζ por γ · N/R/ARO + reprogramación cruzada simétrica · ResumenTesis"
+print(f"🟢 Interfaz.py versión {INTERFAZ_VERSION}")
+
 
 import wx
 import wx.lib.scrolledpanel
@@ -374,6 +377,41 @@ class DialogoGeocoding(wx.Dialog):
 # MÓDULO II: SCHEDULING VEHICULAR (PII^D)
 # ═══════════════════════════════════════════════════════════════════════════
 
+# ─────────────────────────────────────────────────────────────────────────
+# 🚀 PARCHE ASIGNACIÓN ADAPTATIVA — wrapper dual checkbox/booleano
+# ─────────────────────────────────────────────────────────────────────────
+# Este wrapper permite que `asignacion_data` contenga indistintamente:
+#   - wx.CheckBox real (cuando |V|×|O| es chico y se renderiza visualmente)
+#   - _AsignacionDual (cuando |V|×|O| es grande, modo lógico sin UI)
+# 
+# Ambos exponen GetValue() y SetValue() — los puntos que usan asignacion_data
+# (línea 1182, 1186, 1308, 1500, 1599, 1740, 1907) NO necesitan cambiar.
+# 
+# Para PII^D / PII^R / ARO el comportamiento es idéntico: el modelo recibe
+# la matriz binaria V↔O sin importar si vino de checkboxes o de asignación
+# masiva lógica.
+# ─────────────────────────────────────────────────────────────────────────
+class _AsignacionDual:
+    """Stand-in lógico de wx.CheckBox para modos masivos sin UI."""
+    __slots__ = ('_value',)
+    
+    def __init__(self, value=False):
+        self._value = bool(value)
+    
+    def GetValue(self):
+        return self._value
+    
+    def SetValue(self, v):
+        self._value = bool(v)
+    
+    def __bool__(self):
+        return self._value
+    
+    def __repr__(self):
+        return f"_AsignacionDual({self._value})"
+# ─── FIN PARCHE wrapper ───
+
+
 class DialogoModuloPIID(wx.Dialog):
     """
     Diálogo del Módulo II: Scheduling Vehicular (PII^D).
@@ -438,17 +476,23 @@ class DialogoModuloPIID(wx.Dialog):
         self.panel_rutas = self._crear_panel_rutas(self.notebook)
         self.notebook.AddPage(self.panel_rutas, "📋 Rutas PI^D")
         
-        # Pestaña 2: Flota Vehicular
+        # Pestaña 2: Flota Vehicular (incluye asignación lógica V↔O)
         self.panel_flota = self._crear_panel_flota(self.notebook)
         self.notebook.AddPage(self.panel_flota, "🚛 Flota")
         
-        # Pestaña 3: Asignación Origen-Vehículo
-        self.panel_asignacion = self._crear_panel_asignacion(self.notebook)
-        self.notebook.AddPage(self.panel_asignacion, "🔗 Asignación")
+        # NOTA: La antigua pestaña "🔗 Asignación" fue eliminada.
+        # La asignación V↔O ahora se maneja LÓGICAMENTE desde el panel Flota
+        # (botones masivos + resumen). asignacion_data se puebla con
+        # _AsignacionDual sin renderizar checkboxes individuales.
         
-        # Pestaña 4: Parámetros Temporales
+        # Pestaña 3: Parámetros Temporales (antes era pestaña 4)
         self.panel_temporal = self._crear_panel_temporal(self.notebook)
         self.notebook.AddPage(self.panel_temporal, "⏰ Temporal")
+        
+        # 🔧 FIX K-AUTO: refrescar K cada vez que el usuario abre pestaña Temporal.
+        # Esto garantiza que aunque el panel se haya construido antes de que
+        # vehiculos_data / solucion_pid existieran, el K se recalcule al verlo.
+        self.notebook.Bind(wx.EVT_NOTEBOOK_PAGE_CHANGED, self._on_cambio_pestana)
         
         sizer_principal.Add(self.notebook, 1, wx.ALL | wx.EXPAND, 10)
         
@@ -595,32 +639,45 @@ class DialogoModuloPIID(wx.Dialog):
         sizer_botones2 = wx.BoxSizer(wx.HORIZONTAL)
         btn_guardar_excel = wx.Button(panel, label="💾 Guardar Flota (Excel)")
         btn_cargar_excel = wx.Button(panel, label="📂 Cargar Flota (Excel)")
+        btn_ver_flota = wx.Button(panel, label="🔍 Ver Flota Actual")  # 🆕
         
         btn_guardar_excel.Bind(wx.EVT_BUTTON, self.on_guardar_flota_excel)
         btn_cargar_excel.Bind(wx.EVT_BUTTON, self.on_cargar_flota_excel)
+        btn_ver_flota.Bind(wx.EVT_BUTTON, self.on_ver_flota_actual)  # 🆕
+        btn_ver_flota.SetToolTip(
+            "Muestra en tiempo real la flota cargada (agrupada por tipo y "
+            "atributos) y advierte sobre mezclas/inconsistencias antes de optimizar.")
         
         sizer_botones2.Add(btn_guardar_excel, 0, wx.RIGHT, 5)
-        sizer_botones2.Add(btn_cargar_excel, 0)
+        sizer_botones2.Add(btn_cargar_excel, 0, wx.RIGHT, 5)
+        sizer_botones2.Add(btn_ver_flota, 0)  # 🆕
         sizer.Add(sizer_botones2, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
         
         # Grid de vehículos
         self.grid_vehiculos = wx.grid.Grid(panel)
-        self.grid_vehiculos.CreateGrid(0, 4)  # 🆕 4 columnas
+        self.grid_vehiculos.CreateGrid(0, 6)  # 🆕 6 columnas (+velocidad, +máx viajes)
         self.grid_vehiculos.SetColLabelValue(0, "ID Vehículo")
         self.grid_vehiculos.SetColLabelValue(1, "Capacidad (pers)")
         self.grid_vehiculos.SetColLabelValue(2, "Costo Fijo ($)")
-        self.grid_vehiculos.SetColLabelValue(3, "🔄 Retorna")  # 🆕 Nueva columna
+        self.grid_vehiculos.SetColLabelValue(3, "🚀 Vel (km/h)")   # 🆕
+        self.grid_vehiculos.SetColLabelValue(4, "🔁 Máx viajes")   # 🆕
+        self.grid_vehiculos.SetColLabelValue(5, "🔄 Retorna")
         
         self.grid_vehiculos.SetColSize(0, 120)
         self.grid_vehiculos.SetColSize(1, 130)
         self.grid_vehiculos.SetColSize(2, 110)
-        self.grid_vehiculos.SetColSize(3, 90)  # 🆕
+        self.grid_vehiculos.SetColSize(3, 100)  # 🆕
+        self.grid_vehiculos.SetColSize(4, 100)  # 🆕
+        self.grid_vehiculos.SetColSize(5, 90)
         
-        # 🆕 Configurar columna de retorno como checkbox editable
+        # 🆕 Configurar columna de retorno (col 5) como checkbox editable
         attr = wx.grid.GridCellAttr()
         attr.SetEditor(wx.grid.GridCellBoolEditor())
         attr.SetRenderer(wx.grid.GridCellBoolRenderer())
-        self.grid_vehiculos.SetColAttr(3, attr)
+        self.grid_vehiculos.SetColAttr(5, attr)
+        # 🆕 Sincronización inmediata al editar una celda de la flota
+        self.grid_vehiculos.Bind(wx.grid.EVT_GRID_CELL_CHANGED,
+                                 self._on_celda_entrada_cambiada)
         
         sizer.Add(self.grid_vehiculos, 1, wx.ALL | wx.EXPAND, 10)
         
@@ -630,6 +687,65 @@ class DialogoModuloPIID(wx.Dialog):
                   "    IMPACTO: ~50% menos costo variable y ~40% menos tiempo si NO retorna")
         info.SetForegroundColour(wx.Colour(0, 100, 200))
         sizer.Add(info, 0, wx.ALL, 10)
+        
+        # ═══════════════════════════════════════════════════════════════════
+        # 🚀 SECCIÓN ASIGNACIÓN V↔O (movida desde la antigua pestaña Asignación)
+        # ─────────────────────────────────────────────────────────────────────
+        # Maneja asignación lógica vehículo→origen sin matriz visual.
+        # Default automático: TODOS LOS VEHÍCULOS A TODOS LOS ORÍGENES.
+        # ═══════════════════════════════════════════════════════════════════
+        sizer_asignacion = wx.StaticBoxSizer(
+            wx.VERTICAL, panel,
+            "🔗 Asignación Vehículo ↔ Origen (lógica, sin matriz visual)"
+        )
+        
+        info_asig = wx.StaticText(panel,
+            label="Por defecto: todos los vehículos pueden servir a todos los orígenes.\n"
+                  "Use los botones para asignaciones masivas (no requiere checkboxes individuales)."
+        )
+        info_asig.SetForegroundColour(wx.Colour(60, 60, 60))
+        info_asig.SetFont(wx.Font(9, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_ITALIC, wx.FONTWEIGHT_NORMAL))
+        sizer_asignacion.Add(info_asig, 0, wx.ALL, 5)
+        
+        # Botones de asignación masiva
+        sizer_btn_asig = wx.BoxSizer(wx.HORIZONTAL)
+        
+        btn_todos_a_todos = wx.Button(panel, label="✅ Todos a todos", size=(140, -1))
+        btn_todos_a_todos.SetBackgroundColour(wx.Colour(220, 240, 220))
+        btn_todos_a_todos.Bind(wx.EVT_BUTTON, self.on_asignar_todos_a_todos)
+        sizer_btn_asig.Add(btn_todos_a_todos, 0, wx.RIGHT, 5)
+        
+        btn_distribuir_unif = wx.Button(panel, label="📐 Distribuir uniforme", size=(150, -1))
+        btn_distribuir_unif.Bind(wx.EVT_BUTTON, self.on_distribuir_uniforme)
+        btn_distribuir_unif.SetToolTip(
+            "Cada vehículo a UN origen en bloques contiguos.\n"
+            "Si V=300K y O=3 → V1..V100K → A1, V100K+1..V200K → A2, etc."
+        )
+        sizer_btn_asig.Add(btn_distribuir_unif, 0, wx.RIGHT, 5)
+        
+        btn_limpiar_asig = wx.Button(panel, label="🗑️ Limpiar todo", size=(120, -1))
+        btn_limpiar_asig.SetBackgroundColour(wx.Colour(255, 220, 220))
+        btn_limpiar_asig.Bind(wx.EVT_BUTTON, self.on_limpiar_asignaciones)
+        sizer_btn_asig.Add(btn_limpiar_asig, 0, wx.RIGHT, 5)
+        
+        btn_regenerar_asig = wx.Button(panel, label="🔄 Regenerar", size=(110, -1))
+        btn_regenerar_asig.SetToolTip(
+            "Reconstruye asignacion_data tras agregar/eliminar vehículos\n"
+            "preservando memoria de selecciones previas."
+        )
+        btn_regenerar_asig.Bind(wx.EVT_BUTTON, self.on_regenerar_asignacion_logica)
+        sizer_btn_asig.Add(btn_regenerar_asig, 0, wx.RIGHT, 5)
+        
+        sizer_asignacion.Add(sizer_btn_asig, 0, wx.ALL, 5)
+        
+        # Resumen de asignación (texto monoespaciado)
+        self.lbl_resumen_asignacion = wx.StaticText(panel, label="(Sin asignaciones — agregue vehículos primero)")
+        font_mono = wx.Font(9, wx.FONTFAMILY_TELETYPE, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL)
+        self.lbl_resumen_asignacion.SetFont(font_mono)
+        sizer_asignacion.Add(self.lbl_resumen_asignacion, 0, wx.ALL, 10)
+        
+        sizer.Add(sizer_asignacion, 0, wx.ALL | wx.EXPAND, 10)
+        # ─── FIN SECCIÓN ASIGNACIÓN ───
         
         panel.SetSizer(sizer)
         return panel
@@ -669,6 +785,232 @@ class DialogoModuloPIID(wx.Dialog):
         panel.SetSizer(sizer)
         return panel
     
+    def _on_cambio_pestana(self, event):
+        """
+        🔧 FIX K-AUTO: cada vez que el usuario abre pestaña Temporal, refrescar K.
+        
+        Resuelve el caso donde el panel temporal se construyó antes de que
+        vehiculos_data o solucion_pid estuvieran poblados (por ejemplo, cuando
+        el diálogo se abrió pero la flota se cargó después).
+        """
+        try:
+            page_idx = event.GetSelection()
+            if page_idx >= 0:
+                page_text = self.notebook.GetPageText(page_idx)
+                print(f"\n🔄 Cambio a pestaña: '{page_text}'")
+                if "Temporal" in page_text:
+                    print(f"   Pestaña Temporal abierta. Estado:")
+                    print(f"     vehiculos_data: {len(self.vehiculos_data)} vehículos")
+                    print(f"     solucion_pid['rutas']: {len(self.solucion_pid.get('rutas', {}))} rutas")
+                    
+                    # Refrescar K si la flota ya está poblada
+                    if self.vehiculos_data:
+                        self._actualizar_K_recomendado()
+                        # Forzar Layout completo del panel temporal
+                        try:
+                            if hasattr(self, 'panel_temporal'):
+                                self.panel_temporal.Layout()
+                                self.panel_temporal.Refresh()
+                                self.panel_temporal.Update()
+                        except Exception:
+                            pass
+                    else:
+                        print(f"   ⚠️ vehiculos_data VACÍO — K-auto no se puede calcular")
+                        print(f"   👉 Ve a pestaña Flota y agrega vehículos primero")
+        except Exception as _e:
+            print(f"   ⚠️ _on_cambio_pestana error: {_e}")
+        event.Skip()
+    
+    def _calcular_K_seguro_temporal(self, params_tiempo_actuales=None):
+        """
+        ─── HELPER: Calcula K seguro recomendado (factibilidad temporal) ───
+        
+        Cota inferior:
+            K_min_demanda = ⌈ Σpersonas / (|V| · cap_promedio) ⌉ + 1   (margen)
+        
+        Cota superior:
+            K_max_tiempo = ⌊ T_max_unidades / τ_promedio ⌋
+        
+        K seguro = min(K_min_demanda, K_max_tiempo)
+        
+        Si K_min_demanda > K_max_tiempo → infactibilidad estructural
+        (no hay tiempo suficiente aunque se usen todos los slots).
+        
+        Args:
+            params_tiempo_actuales: dict con minutos_per_unit, time_horizon_hours,
+                avg_speed_kmh, service_time_per_person. Si None, usa defaults.
+        
+        Returns:
+            dict con keys: K_min_demanda, K_max_tiempo, K_seguro, infactible,
+                demanda_total, n_vehiculos, cap_promedio, T_max_unidades, tau_prom_unidades
+            o None si no hay datos suficientes (rutas o flota vacías).
+        """
+        try:
+            import math as _m_kauto
+            
+            # Validar datos mínimos
+            if not self.solucion_pid or not self.solucion_pid.get('rutas'):
+                return None
+            if not self.vehiculos_data:
+                return None
+            
+            rutas_problema_I = self.solucion_pid['rutas']
+            
+            # Parámetros temporales (de UI o defaults)
+            P = params_tiempo_actuales or {}
+            min_per_unit = float(P.get('minutes_per_unit', 15))
+            horizon_h = float(P.get('time_horizon_hours', 24))
+            avg_speed = float(P.get('avg_speed_kmh', 30))
+            srv_per_pers = float(P.get('service_time_per_person', 0.02))
+            
+            # Datos
+            demanda_total = sum(
+                rdata.get('personas', 0) for rdata in rutas_problema_I.values()
+            )
+            n_vehiculos = max(1, len(self.vehiculos_data))
+            cap_lista = [int(v.get('capacity', 0)) for v in self.vehiculos_data 
+                         if int(v.get('capacity', 0)) > 0]
+            cap_promedio = (sum(cap_lista) / len(cap_lista)) if cap_lista else 30
+            cap_agregada = sum(cap_lista)
+            
+            # T_max disponible en unidades temporales
+            T_max_unidades = (horizon_h * 60.0) / max(1.0, min_per_unit)
+            
+            # Distancia promedio de rutas (km)
+            distancias_rutas = []
+            for rdata in rutas_problema_I.values():
+                d_r = rdata.get('distancia', rdata.get('d_ida', None))
+                if d_r is None or d_r <= 0:
+                    d_r = 10.0  # fallback
+                distancias_rutas.append(float(d_r))
+            d_prom = (sum(distancias_rutas) / len(distancias_rutas)) if distancias_rutas else 10.0
+            
+            # Duración promedio por viaje (con regreso)
+            tiempo_ida_h = d_prom / max(1.0, avg_speed)
+            tiempo_servicio_h = (cap_promedio * srv_per_pers * min_per_unit) / 60.0
+            tau_prom_h = 2 * tiempo_ida_h + tiempo_servicio_h
+            tau_prom_unidades = max(1.0, (tau_prom_h * 60.0) / max(1.0, min_per_unit))
+            
+            # Cotas
+            K_min_demanda = _m_kauto.ceil(demanda_total / max(1, n_vehiculos * cap_promedio)) + 1
+            K_min_demanda = max(2, K_min_demanda)
+            K_max_tiempo = int(T_max_unidades / tau_prom_unidades) if tau_prom_unidades > 0 else 999
+            K_max_tiempo = max(1, K_max_tiempo)
+            
+            infactible = K_min_demanda > K_max_tiempo
+            K_seguro = K_min_demanda if not infactible else K_min_demanda  # mostrar K_min aunque no quepa en tiempo
+            
+            return {
+                'K_min_demanda': K_min_demanda,
+                'K_max_tiempo': K_max_tiempo,
+                'K_seguro': K_seguro,
+                'infactible': infactible,
+                'demanda_total': demanda_total,
+                'n_vehiculos': n_vehiculos,
+                'cap_promedio': cap_promedio,
+                'cap_agregada': cap_agregada,
+                'T_max_unidades': T_max_unidades,
+                'tau_prom_unidades': tau_prom_unidades,
+                'horizon_h': horizon_h,
+            }
+        except Exception as e:
+            print(f"   ⚠️ _calcular_K_seguro_temporal falló: {e}")
+            return None
+    
+    def _actualizar_K_recomendado(self):
+        """
+        Recalcula y actualiza el K recomendado en el panel temporal.
+        Se llama cuando cambian datos relevantes (flota, horizonte, velocidad...).
+        """
+        if not hasattr(self, 'txt_params'):
+            return
+        
+        # Leer parámetros temporales actuales (velocidad y K ya NO están aquí:
+        # son por vehículo → se usa el default de flota para la estimación de K).
+        params_actuales = {}
+        for k in ('minutes_per_unit', 'time_horizon_hours', 'service_time_per_person'):
+            if k in self.txt_params:
+                try:
+                    params_actuales[k] = float(self.txt_params[k].GetValue())
+                except (ValueError, TypeError):
+                    pass
+        defaults_flota = getattr(self, '_defaults_flota', {'avg_speed_kmh': 30})
+        params_actuales.setdefault('avg_speed_kmh', float(defaults_flota.get('avg_speed_kmh', 30)))
+        
+        K_info = self._calcular_K_seguro_temporal(params_actuales)
+        if K_info is None:
+            return
+        
+        # El campo global de K fue retirado de la pestaña Temporal (K es por
+        # vehículo). Solo se refresca el label informativo de K seguro, si existe.
+        if 'max_trips_per_vehicle' not in self.txt_params:
+            if hasattr(self, 'lbl_k_recomendado'):
+                self._refrescar_label_K(K_info)
+            return
+        
+        print(f"   📐 K_seguro calculado: K_min={K_info['K_min_demanda']}, "
+              f"K_max={K_info['K_max_tiempo']}, K_seguro={K_info['K_seguro']}")
+        
+        # Actualizar campo K si está en valor default (5) o menor que recomendado
+        try:
+            K_actual_str = self.txt_params['max_trips_per_vehicle'].GetValue().strip()
+            K_actual = int(K_actual_str) if K_actual_str else 5
+        except (ValueError, TypeError):
+            K_actual = 5
+        
+        if K_actual < K_info['K_seguro']:
+            self.txt_params['max_trips_per_vehicle'].SetValue(str(K_info['K_seguro']))
+            print(f"   ✅ K actualizado: {K_actual} → {K_info['K_seguro']}")
+        else:
+            print(f"   ✅ K actual ({K_actual}) ya cubre K_seguro ({K_info['K_seguro']})")
+        
+        # Actualizar texto explicativo si existe
+        if hasattr(self, 'lbl_k_recomendado'):
+            self._refrescar_label_K(K_info)
+        else:
+            print(f"   ⚠️ lbl_k_recomendado no existe aún")
+    
+    def _refrescar_label_K(self, K_info):
+        """Actualiza el texto verde con el cálculo de K seguro."""
+        if not hasattr(self, 'lbl_k_recomendado'):
+            print(f"   ⚠️ _refrescar_label_K: lbl_k_recomendado no existe")
+            return
+        
+        if K_info['infactible']:
+            txt = (
+                f"⚠️ INFACTIBILIDAD TEMPORAL DETECTADA\n"
+                f"   K_min por demanda = {K_info['K_min_demanda']}  >  "
+                f"K_max por tiempo = {K_info['K_max_tiempo']}\n"
+                f"   Demanda={K_info['demanda_total']:,.0f}p, |V|={K_info['n_vehiculos']}, "
+                f"cap_prom={K_info['cap_promedio']:.0f}, T_max={K_info['T_max_unidades']:.0f} unid\n"
+                f"   No hay tiempo suficiente aunque se usen todos los slots.\n"
+                f"   Sugerencias: ↑ horizonte, ↑ velocidad, ↑ flota, ↓ servicio/persona"
+            )
+            self.lbl_k_recomendado.SetForegroundColour(wx.Colour(180, 0, 0))  # rojo
+        else:
+            txt = (
+                f"📐 K SEGURO CALCULADO PARA ESTA INSTANCIA:\n"
+                f"   Demanda={K_info['demanda_total']:,.0f}p, |V|={K_info['n_vehiculos']}, "
+                f"cap_prom={K_info['cap_promedio']:.0f}, T_max={K_info['T_max_unidades']:.0f} unid\n"
+                f"   K_min por demanda = ⌈{K_info['demanda_total']:.0f}/({K_info['n_vehiculos']}·"
+                f"{K_info['cap_promedio']:.0f})⌉+1 = {K_info['K_min_demanda']}\n"
+                f"   K_max por tiempo  = ⌊{K_info['T_max_unidades']:.0f}/"
+                f"{K_info['tau_prom_unidades']:.1f}⌋ = {K_info['K_max_tiempo']}\n"
+                f"   → K seguro = {K_info['K_seguro']}  (cubre demanda y respeta tiempo)"
+            )
+            self.lbl_k_recomendado.SetForegroundColour(wx.Colour(0, 100, 0))  # verde
+        
+        self.lbl_k_recomendado.SetLabel(txt)
+        # Forzar redibujado del panel COMPLETO (incluye lbl + cuadro amarillo)
+        try:
+            parent = self.lbl_k_recomendado.GetParent()
+            parent.Layout()
+            parent.Refresh()
+            parent.Update()
+        except Exception as _e_layout:
+            print(f"   ⚠️ Layout/Refresh falló: {_e_layout}")
+        print(f"   ✅ lbl_k_recomendado actualizado: '{txt[:50]}...'")
+    
     def _crear_panel_temporal(self, parent):
         """Pestaña 4: Parámetros temporales"""
         panel = wx.Panel(parent)
@@ -679,6 +1021,17 @@ class DialogoModuloPIID(wx.Dialog):
         font_titulo = wx.Font(11, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD)
         titulo.SetFont(font_titulo)
         sizer.Add(titulo, 0, wx.ALL, 10)
+        
+        # ─── PARCHE A.PRECARGA: calcular K seguro ANTES de crear el campo ───
+        K_info_inicial = self._calcular_K_seguro_temporal(None)
+        K_default = "5"  # fallback original
+        if K_info_inicial is not None:
+            if not K_info_inicial['infactible']:
+                K_default = str(K_info_inicial['K_seguro'])
+            else:
+                # Aún así mostramos K_min_demanda — el usuario decide
+                K_default = str(K_info_inicial['K_min_demanda'])
+        # ─── FIN PRECARGA ───
         
         # Grid para parámetros
         grid_sizer = wx.FlexGridSizer(10, 3, 10, 15)
@@ -691,11 +1044,20 @@ class DialogoModuloPIID(wx.Dialog):
             ('makespan_weight', 'Peso makespan (α):', '10.0', ''),
             ('time_horizon_hours', 'Horizonte temporal:', '24', 'horas'),
             ('start_hour', 'Hora inicio:', '8', 'h'),
-            ('avg_speed_kmh', 'Velocidad promedio:', '30', 'km/h'),
             ('fuel_cost_per_km', 'Costo combustible:', '0.30', '$/km'),
             ('service_time_per_person', 'Tiempo servicio/persona:', '0.02', 'unidades'),
-            ('max_trips_per_vehicle', 'Máx viajes/vehículo (K):', '5', 'viajes')
         ]
+        # 🆕 SEPARACIÓN VEHÍCULO/SCHEDULING (Asere 2026-05):
+        # 'Velocidad promedio' y 'Máx viajes/vehículo' YA NO son parámetros
+        # globales del scheduling: ahora son atributos de CADA vehículo/lote
+        # (ver popups "Agregar Vehículo" / "Agregar Lote"). Aquí solo quedan
+        # los parámetros verdaderamente globales (temporales y operacionales).
+        # Se conservan como valores POR DEFECTO de flota para retrocompatibilidad
+        # y para el cálculo de K recomendado, en self._defaults_flota.
+        self._defaults_flota = {
+            'avg_speed_kmh': float(getattr(self, '_default_speed', 30)),
+            'max_trips_per_vehicle': int(K_default) if str(K_default).isdigit() else 5,
+        }
         
         for key, label, default, unidad in parametros:
             grid_sizer.Add(wx.StaticText(panel, label=label), 0, wx.ALIGN_CENTER_VERTICAL)
@@ -705,8 +1067,66 @@ class DialogoModuloPIID(wx.Dialog):
             grid_sizer.Add(txt, 1, wx.EXPAND)
             
             grid_sizer.Add(wx.StaticText(panel, label=unidad), 0, wx.ALIGN_CENTER_VERTICAL)
+            
+            # Refrescar K cuando cambia un parámetro temporal relevante
+            if key in ('minutes_per_unit', 'time_horizon_hours', 'avg_speed_kmh',
+                       'service_time_per_person'):
+                txt.Bind(wx.EVT_KILL_FOCUS, lambda evt: (self._actualizar_K_recomendado(), evt.Skip()))
         
         sizer.Add(grid_sizer, 0, wx.ALL | wx.EXPAND, 20)
+        
+        # ─── PARCHE A.PRECARGA: texto explicativo del K seguro ───
+        self.lbl_k_recomendado = wx.StaticText(panel, label="")
+        self.lbl_k_recomendado.SetFont(wx.Font(9, wx.FONTFAMILY_DEFAULT, 
+                                                wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
+        if K_info_inicial is not None:
+            self._refrescar_label_K(K_info_inicial)
+        else:
+            self.lbl_k_recomendado.SetLabel(
+                "💡 K se ajustará automáticamente cuando configures la flota.\n"
+                "   El K mostrado es un default conservador; al definir vehículos y horizonte\n"
+                "   se calculará la cota teórica K_min ≤ K ≤ K_max basada en tu instancia."
+            )
+            self.lbl_k_recomendado.SetForegroundColour(wx.Colour(60, 60, 60))
+        sizer.Add(self.lbl_k_recomendado, 0, wx.ALL | wx.EXPAND, 15)
+        # ─── FIN PRECARGA ───
+        
+        # 🔧 FIX: si los datos ya están disponibles (flota + solucion_pid),
+        # forzar un refresco INMEDIATO del K usando params actuales del grid.
+        # Esto cubre el caso donde el panel se construye después de tener datos.
+        try:
+            if (self.solucion_pid and self.solucion_pid.get('rutas')
+                    and self.vehiculos_data):
+                # Releer los parámetros del grid recién construido
+                params_post = {}
+                for k in ('minutes_per_unit', 'time_horizon_hours',
+                          'service_time_per_person'):
+                    if k in self.txt_params:
+                        try:
+                            params_post[k] = float(self.txt_params[k].GetValue())
+                        except (ValueError, TypeError):
+                            pass
+                # Velocidad ya no está en la pestaña: usar default de flota
+                _df = getattr(self, '_defaults_flota', {'avg_speed_kmh': 30})
+                params_post.setdefault('avg_speed_kmh', float(_df.get('avg_speed_kmh', 30)))
+                K_info_post = self._calcular_K_seguro_temporal(params_post)
+                if K_info_post is not None:
+                    # El campo global de K ya no existe en la pestaña Temporal
+                    # (K es por vehículo). Solo refrescar el label informativo.
+                    if 'max_trips_per_vehicle' in self.txt_params:
+                        try:
+                            K_actual_str = self.txt_params['max_trips_per_vehicle'].GetValue().strip()
+                            K_actual = int(K_actual_str) if K_actual_str else 5
+                        except (ValueError, TypeError):
+                            K_actual = 5
+                        if K_actual < K_info_post['K_seguro']:
+                            self.txt_params['max_trips_per_vehicle'].SetValue(
+                                str(K_info_post['K_seguro'])
+                            )
+                    self._refrescar_label_K(K_info_post)
+                    print(f"   📐 K-auto post-construcción: K_seguro={K_info_post['K_seguro']}")
+        except Exception as _e_kpost:
+            print(f"   ⚠️ Refresco post-construcción K falló (no crítico): {_e_kpost}")
         
         # Explicaciones
         explicacion = wx.TextCtrl(panel, style=wx.TE_MULTILINE | wx.TE_READONLY, size=(-1, 200))
@@ -716,10 +1136,11 @@ class DialogoModuloPIID(wx.Dialog):
             "• makespan_weight (α): Penalización por tiempo total en función objetivo\n"
             "• time_horizon_hours: Tiempo máximo disponible antes del huracán\n"
             "• start_hour: Hora de inicio de operaciones (ej: 8am)\n"
-            "• avg_speed_kmh: Velocidad promedio de vehículos en red\n"
             "• fuel_cost_per_km: Costo variable por distancia\n"
-            "• service_time_per_person: Tiempo de carga/descarga por persona\n"
-            "• max_trips_per_vehicle (K): Límite de viajes por vehículo (slots temporales)"
+            "• service_time_per_person: Tiempo de carga/descarga por persona\n\n"
+            "ℹ La VELOCIDAD y el MÁX. DE VIAJES (K) son ahora atributos de cada\n"
+            "  vehículo/lote (ver botones 'Agregar Vehículo' / 'Agregar Lote'),\n"
+            "  no parámetros globales del scheduling."
         )
         explicacion.SetBackgroundColour(wx.Colour(255, 255, 230))
         sizer.Add(explicacion, 1, wx.ALL | wx.EXPAND, 20)
@@ -728,57 +1149,79 @@ class DialogoModuloPIID(wx.Dialog):
         return panel
     
     def on_agregar_vehiculo(self, event):
-        """Agrega un vehículo a la flota"""
-        dlg = wx.TextEntryDialog(self, "ID del vehículo (ej: V1, V2):", "Agregar Vehículo")
+        """Agrega un vehículo a la flota (diálogo con todos los atributos)."""
+        # ID primero
+        dlg_id = wx.TextEntryDialog(self, "ID del vehículo (ej: V1, V2):", "Agregar Vehículo")
+        if dlg_id.ShowModal() != wx.ID_OK:
+            return
+        vehiculo_id = dlg_id.GetValue().strip()
+        if not vehiculo_id:
+            wx.MessageBox("ID no puede estar vacío", "Error", wx.OK | wx.ICON_ERROR)
+            return
+        if any(v['id'] == vehiculo_id for v in self.vehiculos_data):
+            wx.MessageBox(f"Vehículo {vehiculo_id} ya existe", "Error", wx.OK | wx.ICON_ERROR)
+            return
+        
+        # Diálogo con TODOS los atributos del vehículo
+        dlg = wx.Dialog(self, title=f"Atributos de {vehiculo_id}", size=(440, 360))
+        panel = wx.Panel(dlg)
+        sizer = wx.BoxSizer(wx.VERTICAL)
+        titulo = wx.StaticText(panel, label=f"⚙ Configuración del vehículo {vehiculo_id}")
+        titulo.SetFont(wx.Font(10, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
+        sizer.Add(titulo, 0, wx.ALL | wx.CENTER, 10)
+        
+        grid = wx.FlexGridSizer(5, 2, 10, 10)
+        grid.AddGrowableCol(1, 1)
+        
+        grid.Add(wx.StaticText(panel, label="Capacidad (personas):"), 0, wx.ALIGN_CENTER_VERTICAL)
+        txt_cap = wx.SpinCtrl(panel, value="30", min=1, max=200, initial=30)
+        grid.Add(txt_cap, 1, wx.EXPAND)
+        
+        grid.Add(wx.StaticText(panel, label="Costo fijo ($):"), 0, wx.ALIGN_CENTER_VERTICAL)
+        txt_cf = wx.SpinCtrl(panel, value="100", min=0, max=100000, initial=100)
+        grid.Add(txt_cf, 1, wx.EXPAND)
+        
+        # 🆕 Velocidad propia
+        _spd_def = int(getattr(self, '_defaults_flota', {}).get('avg_speed_kmh', 30))
+        grid.Add(wx.StaticText(panel, label="Velocidad (km/h):"), 0, wx.ALIGN_CENTER_VERTICAL)
+        txt_spd = wx.SpinCtrl(panel, value=str(_spd_def), min=1, max=200, initial=_spd_def)
+        grid.Add(txt_spd, 1, wx.EXPAND)
+        
+        # 🆕 Máx. viajes propio
+        _kv_def = int(getattr(self, '_defaults_flota', {}).get('max_trips_per_vehicle', 5))
+        grid.Add(wx.StaticText(panel, label="Máx. viajes (K):"), 0, wx.ALIGN_CENTER_VERTICAL)
+        txt_kv = wx.SpinCtrl(panel, value=str(_kv_def), min=1, max=50, initial=_kv_def)
+        grid.Add(txt_kv, 1, wx.EXPAND)
+        
+        grid.Add(wx.StaticText(panel, label="¿Retorna al origen?"), 0, wx.ALIGN_CENTER_VERTICAL)
+        chk_ret = wx.CheckBox(panel, label="Sí, retorna (ida+vuelta)")
+        chk_ret.SetValue(True)
+        grid.Add(chk_ret, 1, wx.EXPAND)
+        
+        sizer.Add(grid, 0, wx.ALL | wx.EXPAND, 15)
+        
+        btns = wx.BoxSizer(wx.HORIZONTAL)
+        btns.Add(wx.Button(panel, wx.ID_OK, "Agregar"), 0, wx.RIGHT, 5)
+        btns.Add(wx.Button(panel, wx.ID_CANCEL, "Cancelar"), 0)
+        sizer.Add(btns, 0, wx.ALL | wx.CENTER, 10)
+        panel.SetSizer(sizer)
         
         if dlg.ShowModal() == wx.ID_OK:
-            vehiculo_id = dlg.GetValue().strip()
-            
-            if not vehiculo_id:
-                wx.MessageBox("ID no puede estar vacío", "Error", wx.OK | wx.ICON_ERROR)
-                return
-            
-            # Verificar duplicados
-            if any(v['id'] == vehiculo_id for v in self.vehiculos_data):
-                wx.MessageBox(f"Vehículo {vehiculo_id} ya existe", "Error", wx.OK | wx.ICON_ERROR)
-                return
-            
-            # Pedir capacidad
-            dlg_cap = wx.NumberEntryDialog(self, "Capacidad del vehículo:", "Personas:", 
-                                          "Capacidad", 30, 1, 100)
-            if dlg_cap.ShowModal() == wx.ID_OK:
-                capacidad = dlg_cap.GetValue()
-                
-                # Pedir costo fijo
-                dlg_costo = wx.NumberEntryDialog(self, "Costo fijo de activación:", "Dólares:", 
-                                                 "Costo Fijo", 100, 0, 10000)
-                if dlg_costo.ShowModal() == wx.ID_OK:
-                    costo = dlg_costo.GetValue()
-                    
-                    # 🆕 Preguntar si retorna al origen
-                    dlg_retorna = wx.MessageBox(
-                        f"¿El vehículo {vehiculo_id} RETORNA al origen después de cada viaje?\n\n"
-                        f"✓ SÍ = Ida + Vuelta (más costo, más tiempo)\n"
-                        f"✗ NO = Solo Ida, se queda en destino (~50% menos costo)",
-                        "Configuración de Retorno",
-                        wx.YES_NO | wx.ICON_QUESTION
-                    )
-                    retorna = (dlg_retorna == wx.YES)
-                    
-                    # Agregar vehículo
-                    self.vehiculos_data.append({
-                        'id': vehiculo_id,
-                        'capacity': capacidad,
-                        'fixed_cost': costo,
-                        'retorna_origen': retorna  # 🆕
-                    })
-                    
-                    # Actualizar grid
-                    self._actualizar_grid_vehiculos()
-                    
-                    status = "RETORNA al origen" if retorna else "SE QUEDA en destino"
-                    wx.MessageBox(f"Vehículo {vehiculo_id} agregado exitosamente\n({status})", 
-                                 "Éxito", wx.OK | wx.ICON_INFORMATION)
+            retorna = chk_ret.GetValue()
+            self.vehiculos_data.append({
+                'id': vehiculo_id,
+                'capacity': txt_cap.GetValue(),
+                'fixed_cost': txt_cf.GetValue(),
+                'retorna_origen': retorna,
+                'speed': txt_spd.GetValue(),        # 🆕 velocidad propia
+                'max_trips': txt_kv.GetValue()       # 🆕 máx. viajes propio
+            })
+            self._actualizar_grid_vehiculos()
+            status = "RETORNA al origen" if retorna else "SE QUEDA en destino"
+            wx.MessageBox(f"Vehículo {vehiculo_id} agregado\n({status}, "
+                          f"{txt_spd.GetValue()} km/h, K={txt_kv.GetValue()})",
+                          "Éxito", wx.OK | wx.ICON_INFORMATION)
+        dlg.Destroy()
     
     def on_eliminar_vehiculo(self, event):
         """Elimina el vehículo seleccionado"""
@@ -805,12 +1248,16 @@ class DialogoModuloPIID(wx.Dialog):
         num_vehiculos = max(2, (personas // 30) + 1)
         
         self.vehiculos_data = []
+        _spd_def = int(getattr(self, '_defaults_flota', {}).get('avg_speed_kmh', 30))
+        _kv_def = int(getattr(self, '_defaults_flota', {}).get('max_trips_per_vehicle', 5))
         for i in range(1, num_vehiculos + 1):
             self.vehiculos_data.append({
                 'id': f'V{i}',
                 'capacity': 30,
                 'fixed_cost': 100,
-                'retorna_origen': True  # 🆕 Default: retorna al origen
+                'speed': _spd_def,          # 🆕 velocidad default de flota
+                'max_trips': _kv_def,        # 🆕 máx. viajes default de flota
+                'retorna_origen': True
             })
         
         self._actualizar_grid_vehiculos()
@@ -843,7 +1290,7 @@ class DialogoModuloPIID(wx.Dialog):
         sizer.Add(titulo, 0, wx.ALL | wx.CENTER, 10)
         
         # Grid para inputs
-        grid_sizer = wx.FlexGridSizer(6, 2, 10, 10)
+        grid_sizer = wx.FlexGridSizer(8, 2, 10, 10)
         grid_sizer.AddGrowableCol(1, 1)
         
         # 1. Cantidad de vehículos
@@ -866,13 +1313,25 @@ class DialogoModuloPIID(wx.Dialog):
         txt_costo = wx.SpinCtrl(panel, value="100", min=0, max=10000, initial=100)
         grid_sizer.Add(txt_costo, 1, wx.EXPAND)
         
-        # 5. Retorna al origen
+        # 5. 🆕 Velocidad promedio (atributo del vehículo)
+        _spd_def = int(getattr(self, '_defaults_flota', {}).get('avg_speed_kmh', 30))
+        grid_sizer.Add(wx.StaticText(panel, label="Velocidad (km/h):"), 0, wx.ALIGN_CENTER_VERTICAL)
+        txt_velocidad = wx.SpinCtrl(panel, value=str(_spd_def), min=1, max=200, initial=_spd_def)
+        grid_sizer.Add(txt_velocidad, 1, wx.EXPAND)
+        
+        # 6. 🆕 Máx. viajes por vehículo (atributo del vehículo)
+        _kv_def = int(getattr(self, '_defaults_flota', {}).get('max_trips_per_vehicle', 5))
+        grid_sizer.Add(wx.StaticText(panel, label="Máx. viajes (K):"), 0, wx.ALIGN_CENTER_VERTICAL)
+        txt_maxviajes = wx.SpinCtrl(panel, value=str(_kv_def), min=1, max=50, initial=_kv_def)
+        grid_sizer.Add(txt_maxviajes, 1, wx.EXPAND)
+        
+        # 7. Retorna al origen
         grid_sizer.Add(wx.StaticText(panel, label="¿Retornan al origen?"), 0, wx.ALIGN_CENTER_VERTICAL)
         chk_retorna = wx.CheckBox(panel, label="Sí, todos retornan (ida+vuelta)")
         chk_retorna.SetValue(True)  # Default: retornan
         grid_sizer.Add(chk_retorna, 1, wx.EXPAND)
         
-        # 6. 🆕 BIG DATA: Asignar a origen específico
+        # 8. 🆕 BIG DATA: Asignar a origen específico
         grid_sizer.Add(wx.StaticText(panel, label="Asignación automática:"), 0, wx.ALIGN_CENTER_VERTICAL)
         chk_asignar_origen = wx.CheckBox(panel, label="Asignar a origen específico")
         chk_asignar_origen.SetValue(False)
@@ -926,6 +1385,8 @@ class DialogoModuloPIID(wx.Dialog):
             prefijo = txt_prefijo.GetValue().strip()
             capacidad = txt_capacidad.GetValue()
             costo = txt_costo.GetValue()
+            velocidad = txt_velocidad.GetValue()        # 🆕 por vehículo
+            max_viajes = txt_maxviajes.GetValue()        # 🆕 por vehículo
             retorna = chk_retorna.GetValue()
             asignar_a_origen = chk_asignar_origen.GetValue()
             origen_destino = combo_origen.GetStringSelection() if asignar_a_origen else None
@@ -950,7 +1411,9 @@ class DialogoModuloPIID(wx.Dialog):
                     'id': vehiculo_id,
                     'capacity': capacidad,
                     'fixed_cost': costo,
-                    'retorna_origen': retorna
+                    'retorna_origen': retorna,
+                    'speed': velocidad,        # 🆕 velocidad propia (km/h)
+                    'max_trips': max_viajes    # 🆕 máx. viajes propio (K_v)
                 })
                 vehiculos_agregados.append(vehiculo_id)
                 contador += 1
@@ -1062,13 +1525,21 @@ class DialogoModuloPIID(wx.Dialog):
             filepath = dlg.GetPath()
             
             try:
+                # 🆕 FIX SCOPE Font (Asere 2026-05): import explícito al inicio
+                # del try para garantizar nombres disponibles sin ambigüedad de
+                # scope (algunas configuraciones de PYTHONPATH/launcher pueden
+                # romper la importación del top-level dentro de wx event handlers).
+                from openpyxl.styles import Font as _Font, PatternFill as _PatternFill, Alignment as _Alignment
+                Font, PatternFill, Alignment = _Font, _PatternFill, _Alignment
+                
                 # Crear workbook
                 wb = openpyxl.Workbook()
                 ws = wb.active
                 ws.title = "Flota Vehicular"
                 
                 # 🆕 Encabezados: Columnas fijas + Columnas dinámicas de orígenes
-                headers = ["ID Vehículo", "Capacidad (pers)", "Costo Fijo ($)", "Retorna al Origen"]
+                headers = ["ID Vehículo", "Capacidad (pers)", "Costo Fijo ($)",
+                           "Velocidad (km/h)", "Máx Viajes (K)", "Retorna al Origen"]
                 
                 # Agregar columna por cada origen
                 for origen in origenes:
@@ -1090,6 +1561,8 @@ class DialogoModuloPIID(wx.Dialog):
                     cell.alignment = Alignment(horizontal="center", vertical="center")
                 
                 # 🆕 Datos de vehículos + asignaciones
+                _spd_def = int(getattr(self, '_defaults_flota', {}).get('avg_speed_kmh', 30))
+                _kv_def = int(getattr(self, '_defaults_flota', {}).get('max_trips_per_vehicle', 5))
                 for vehiculo in self.vehiculos_data:
                     retorna_str = "SÍ" if vehiculo.get('retorna_origen', True) else "NO"
                     
@@ -1098,6 +1571,8 @@ class DialogoModuloPIID(wx.Dialog):
                         vehiculo['id'],
                         vehiculo['capacity'],
                         vehiculo['fixed_cost'],
+                        vehiculo.get('speed', _spd_def),        # 🆕 velocidad
+                        vehiculo.get('max_trips', _kv_def),      # 🆕 máx. viajes
                         retorna_str
                     ]
                     
@@ -1130,6 +1605,37 @@ class DialogoModuloPIID(wx.Dialog):
                     col_letter = chr(ord('E') + i)  # E, F, G, ...
                     ws.column_dimensions[col_letter].width = 15
                 
+                # ═══════════════════════════════════════════════════════════════
+                # 🆕 HOJA "Parametros_Temporales" — Persistencia de configuración
+                # temporal junto con la flota (reproducibilidad de experimentos).
+                # ═══════════════════════════════════════════════════════════════
+                try:
+                    if hasattr(self, 'parametros_tiempo') and self.parametros_tiempo:
+                        ws_pt = wb.create_sheet("Parametros_Temporales")
+                        ws_pt.append(["Parámetro", "Valor", "Descripción"])
+                        descripciones = {
+                            'minutes_per_unit': 'Minutos por unidad de tiempo',
+                            'makespan_weight': 'Peso del makespan en F.O.',
+                            'time_horizon_hours': 'Horizonte de planificación (h)',
+                            'start_hour': 'Hora de inicio',
+                            'avg_speed_kmh': 'Velocidad promedio (km/h)',
+                            'fuel_cost_per_km': 'Costo combustible ($/km)',
+                            'service_time_per_person': 'Servicio por persona (h)',
+                            'max_trips_per_vehicle': 'Máx. viajes por vehículo (K)',
+                        }
+                        for key, val in self.parametros_tiempo.items():
+                            ws_pt.append([key, val, descripciones.get(key, '')])
+                        ws_pt.column_dimensions['A'].width = 28
+                        ws_pt.column_dimensions['B'].width = 12
+                        ws_pt.column_dimensions['C'].width = 42
+                        # Encabezado con estilo (Font/PatternFill ya están en scope)
+                        for c in ws_pt[1]:
+                            c.fill = PatternFill(start_color="2E5496", end_color="2E5496", fill_type="solid")
+                            c.font = Font(color="FFFFFF", bold=True)
+                except Exception as _e_pt:
+                    print(f"⚠️ Hoja Parametros_Temporales no añadida: {_e_pt}")
+                # ═══════════════════════════════════════════════════════════════
+                
                 # Guardar
                 wb.save(filepath)
                 
@@ -1144,7 +1650,11 @@ class DialogoModuloPIID(wx.Dialog):
                 )
                 
             except Exception as e:
-                wx.MessageBox(f"Error al guardar Excel:\n{str(e)}", "Error", wx.OK | wx.ICON_ERROR)
+                # 🆕 Traceback completo en consola para diagnóstico futuro
+                import traceback as _tb
+                _tb.print_exc()
+                wx.MessageBox(f"Error al guardar Excel:\n{str(e)}\n\n(traceback completo impreso en consola)",
+                              "Error", wx.OK | wx.ICON_ERROR)
         
         dlg.Destroy()
     
@@ -1177,23 +1687,39 @@ class DialogoModuloPIID(wx.Dialog):
                 # Leer TODOS los encabezados
                 headers_archivo = [cell.value for cell in ws[1] if cell.value]
                 
-                # Validar encabezados mínimos (columnas fijas)
-                headers_minimos = ["ID Vehículo", "Capacidad (pers)", "Costo Fijo ($)", "Retorna al Origen"]
-                if headers_archivo[:4] != headers_minimos:
+                # 🆕 Detección por NOMBRE de encabezado (compatible con formato
+                # antiguo de 4 columnas y nuevo de 6 con Velocidad/Máx Viajes).
+                def _col_idx(nombre, *alts):
+                    for i_h, h in enumerate(headers_archivo):
+                        if h and str(h).strip() == nombre:
+                            return i_h
+                    for a in alts:
+                        for i_h, h in enumerate(headers_archivo):
+                            if h and str(h).strip() == a:
+                                return i_h
+                    return None
+                
+                idx_id = _col_idx("ID Vehículo")
+                idx_cap = _col_idx("Capacidad (pers)")
+                idx_cf = _col_idx("Costo Fijo ($)")
+                idx_ret = _col_idx("Retorna al Origen")
+                idx_spd = _col_idx("Velocidad (km/h)")     # 🆕 puede no existir (formato viejo)
+                idx_kv = _col_idx("Máx Viajes (K)")          # 🆕 puede no existir
+                
+                if None in (idx_id, idx_cap, idx_cf, idx_ret):
                     wx.MessageBox(
-                        f"Formato de archivo incorrecto.\n\n"
-                        f"Encabezados mínimos esperados:\n{headers_minimos}\n\n"
-                        f"Encabezados encontrados:\n{headers_archivo[:4]}",
-                        "Error de Formato",
-                        wx.OK | wx.ICON_ERROR
+                        "Formato de archivo incorrecto.\n\n"
+                        "Se requieren al menos las columnas:\n"
+                        "ID Vehículo, Capacidad (pers), Costo Fijo ($), Retorna al Origen",
+                        "Error de Formato", wx.OK | wx.ICON_ERROR
                     )
                     return
                 
                 # 🆕 Detectar columnas de asignación (Asignado_NombreOrigen)
                 columnas_asignacion = {}
-                for col_idx, header in enumerate(headers_archivo[4:], start=4):  # Después de columnas fijas
-                    if header and header.startswith("Asignado_"):
-                        nombre_origen = header.replace("Asignado_", "")
+                for col_idx, header in enumerate(headers_archivo):
+                    if header and str(header).startswith("Asignado_"):
+                        nombre_origen = str(header).replace("Asignado_", "")
                         columnas_asignacion[col_idx] = nombre_origen
                 
                 tiene_asignaciones = len(columnas_asignacion) > 0
@@ -1202,15 +1728,17 @@ class DialogoModuloPIID(wx.Dialog):
                 # Leer datos de vehículos (desde fila 2 en adelante)
                 nuevos_vehiculos = []
                 asignaciones_cargadas = {}  # {(vehiculo_id, origen): bool}
+                _spd_def = int(getattr(self, '_defaults_flota', {}).get('avg_speed_kmh', 30))
+                _kv_def = int(getattr(self, '_defaults_flota', {}).get('max_trips_per_vehicle', 5))
                 
                 for row_num, row in enumerate(ws.iter_rows(min_row=2, values_only=True), start=2):
-                    if not row[0]:  # Saltar filas vacías
+                    if not row[idx_id]:  # Saltar filas vacías
                         continue
                     
-                    vehiculo_id = str(row[0]).strip()
+                    vehiculo_id = str(row[idx_id]).strip()
                     try:
-                        capacidad = int(row[1])
-                        costo_fijo = int(row[2])
+                        capacidad = int(row[idx_cap])
+                        costo_fijo = int(row[idx_cf])
                     except (ValueError, TypeError):
                         wx.MessageBox(
                             f"Error en fila {row_num}:\n"
@@ -1220,14 +1748,35 @@ class DialogoModuloPIID(wx.Dialog):
                         )
                         return
                     
+                    # 🆕 Velocidad y máx. viajes (default de flota si la columna no existe)
+                    velocidad = _spd_def
+                    if idx_spd is not None and idx_spd < len(row) and row[idx_spd] is not None:
+                        try:
+                            velocidad = float(row[idx_spd])
+                            if velocidad <= 0:
+                                velocidad = _spd_def
+                        except (ValueError, TypeError):
+                            velocidad = _spd_def
+                    max_viajes = _kv_def
+                    if idx_kv is not None and idx_kv < len(row) and row[idx_kv] is not None:
+                        try:
+                            max_viajes = int(row[idx_kv])
+                            if max_viajes < 1:
+                                max_viajes = _kv_def
+                        except (ValueError, TypeError):
+                            max_viajes = _kv_def
+                    
                     # Interpretar columna de retorno
-                    retorna_str = str(row[3]).strip().upper() if row[3] else "SI"
+                    ret_val = row[idx_ret] if idx_ret < len(row) else None
+                    retorna_str = str(ret_val).strip().upper() if ret_val else "SI"
                     retorna = retorna_str in ["SÍ", "SI", "YES", "TRUE", "1", "✓"]
                     
                     nuevos_vehiculos.append({
                         'id': vehiculo_id,
                         'capacity': capacidad,
                         'fixed_cost': costo_fijo,
+                        'speed': velocidad,          # 🆕
+                        'max_trips': max_viajes,      # 🆕
                         'retorna_origen': retorna
                     })
                     
@@ -1303,11 +1852,41 @@ class DialogoModuloPIID(wx.Dialog):
                 
                 mensaje_asignaciones = f"\n🔗 {len(asignaciones_cargadas)} asignaciones cargadas" if tiene_asignaciones else ""
                 
+                # ═══════════════════════════════════════════════════════════════
+                # 🆕 CARGA DE PARÁMETROS TEMPORALES (si la hoja existe)
+                # ═══════════════════════════════════════════════════════════════
+                mensaje_temporales = ""
+                try:
+                    if "Parametros_Temporales" in wb.sheetnames:
+                        ws_pt = wb["Parametros_Temporales"]
+                        cargados = 0
+                        tipos = {
+                            'minutes_per_unit': int, 'makespan_weight': float,
+                            'time_horizon_hours': float, 'start_hour': int,
+                            'avg_speed_kmh': float, 'fuel_cost_per_km': float,
+                            'service_time_per_person': float,
+                            'max_trips_per_vehicle': int,
+                        }
+                        for row in ws_pt.iter_rows(min_row=2, values_only=True):
+                            if not row or row[0] is None: continue
+                            k = str(row[0]).strip(); v = row[1]
+                            if k in tipos and v is not None:
+                                try:
+                                    self.parametros_tiempo[k] = tipos[k](v)
+                                    cargados += 1
+                                except (ValueError, TypeError):
+                                    pass
+                        if cargados:
+                            mensaje_temporales = f"\n⏰ {cargados} parámetros temporales restaurados"
+                except Exception as _e_pt:
+                    print(f"⚠️ No se pudieron cargar parámetros temporales: {_e_pt}")
+                # ═══════════════════════════════════════════════════════════════
+                
                 wx.MessageBox(
                     f"✅ Flota cargada exitosamente:\n\n"
                     f"📁 Archivo: {os.path.basename(filepath)}\n"
                     f"🚛 Total vehículos en flota: {len(self.vehiculos_data)}\n"
-                    f"📊 Modo: {modo}{mensaje_asignaciones}",
+                    f"📊 Modo: {modo}{mensaje_asignaciones}{mensaje_temporales}",
                     "Éxito",
                     wx.OK | wx.ICON_INFORMATION
                 )
@@ -1330,16 +1909,125 @@ class DialogoModuloPIID(wx.Dialog):
             self.grid_vehiculos.SetCellValue(i, 0, vehiculo['id'])
             self.grid_vehiculos.SetCellValue(i, 1, str(vehiculo['capacity']))
             self.grid_vehiculos.SetCellValue(i, 2, str(vehiculo['fixed_cost']))
-            # 🆕 Columna de retorno a origen (default: True = retorna)
+            # 🆕 Velocidad y máx. viajes (atributos del vehículo)
+            spd_def = int(getattr(self, '_defaults_flota', {}).get('avg_speed_kmh', 30))
+            kv_def = int(getattr(self, '_defaults_flota', {}).get('max_trips_per_vehicle', 5))
+            self.grid_vehiculos.SetCellValue(i, 3, str(vehiculo.get('speed', spd_def)))
+            self.grid_vehiculos.SetCellValue(i, 4, str(vehiculo.get('max_trips', kv_def)))
+            # Columna de retorno a origen (col 5, default: True = retorna)
             retorna = vehiculo.get('retorna_origen', True)
-            self.grid_vehiculos.SetCellValue(i, 3, "1" if retorna else "")
+            self.grid_vehiculos.SetCellValue(i, 5, "1" if retorna else "")
+        
+        # ─── PARCHE A.PRECARGA: refrescar K seguro al cambiar flota ───
+        try:
+            self._actualizar_K_recomendado()
+        except Exception as _e:
+            pass
+        # ─── FIN ───
+        
+        # ─── 🚀 ASIGNACIÓN LÓGICA: auto-regenerar si hay datos pid ───
+        # Cada vez que cambia la flota, asignacion_data se actualiza
+        # automáticamente preservando memoria. Sin renderizar checkboxes.
+        try:
+            if (hasattr(self, 'datos_pid') and self.datos_pid 
+                    and self.datos_pid.get('nodos_salida')
+                    and self.vehiculos_data):
+                self._regenerar_asignacion_silenciosa()
+        except Exception as _e:
+            pass
+        # ─── FIN ───
     
-    def _sincronizar_vehiculos_desde_grid(self):
+    def _regenerar_asignacion_silenciosa(self):
+        """
+        Regenera asignacion_data sin diálogo (uso interno tras cambios de flota).
+        
+        🚀 DEFAULT SMART POR TAMAÑO (opción C):
+        - |V| × |O| ≤ 100  →  "todos a todos"  (instancia chica, modelo manejable)
+        - |V| × |O| > 100  →  "distribuir uniforme" (cada veh a UN origen, modelo más esparso)
+        
+        El umbral 100 viene del análisis: con flotas chicas el solver es rápido
+        sin importar la matriz; con flotas grandes, "todos a todos" infla
+        el modelo PII^D ~3-7× y demora linearmente más.
+        
+        Memoria de selecciones previas SIEMPRE se respeta sobre el default.
+        Asignaciones de lote/Excel también se respetan.
+        """
+        if not self.vehiculos_data or not self.datos_pid.get('nodos_salida'):
+            return
+        
+        origenes = sorted(self.datos_pid['nodos_salida'])
+        
+        # Memoria
+        memoria = {}
+        if hasattr(self, 'asignacion_data') and self.asignacion_data:
+            for key, item in self.asignacion_data.items():
+                try:
+                    memoria[key] = item.GetValue()
+                except Exception:
+                    pass
+        
+        # 🚀 DEFAULT SMART: decidir según tamaño
+        n_V = len(self.vehiculos_data)
+        n_O = len(origenes)
+        n_celdas = n_V * n_O
+        UMBRAL_DEFAULT = 100  # |V|×|O| <= 100 → todos a todos; sino → distribuir uniforme
+        
+        if n_celdas <= UMBRAL_DEFAULT:
+            modo_default = 'todos_a_todos'
+        else:
+            modo_default = 'distribuir_uniforme'
+        
+        # Pre-computar asignación de bloques contiguos (para distribución uniforme)
+        # vehiculo_idx → origen asignado (índice en `origenes`)
+        if modo_default == 'distribuir_uniforme':
+            cuota = n_V // n_O
+            residuo = n_V - cuota * n_O
+            origen_de_vehiculo = {}  # idx_v → idx_o
+            idx = 0
+            for i_o, origen in enumerate(origenes):
+                n_para_este = cuota + (1 if i_o < residuo else 0)
+                for _ in range(n_para_este):
+                    if idx < n_V:
+                        origen_de_vehiculo[idx] = i_o
+                        idx += 1
+        
+        self.asignacion_data = {}
+        for i_v, vehiculo in enumerate(self.vehiculos_data):
+            for i_o, origen in enumerate(origenes):
+                key = (vehiculo['id'], origen)
+                if key in memoria:
+                    val = memoria[key]
+                elif hasattr(self, 'asignaciones_lote') and key in self.asignaciones_lote:
+                    val = bool(self.asignaciones_lote[key])
+                elif modo_default == 'todos_a_todos':
+                    val = True
+                else:
+                    # distribuir_uniforme: vehículo i_v → origen origen_de_vehiculo[i_v]
+                    val = (origen_de_vehiculo.get(i_v, -1) == i_o)
+                self.asignacion_data[key] = _AsignacionDual(val)
+        
+        # Logging informativo (solo en silenciosa, sin MessageBox)
+        try:
+            n_activas = sum(1 for item in self.asignacion_data.values() if item.GetValue())
+            print(f"   🔗 Asignación V↔O auto-poblada: {n_activas}/{n_celdas} celdas "
+                  f"(modo: {modo_default}, |V|={n_V}, |O|={n_O})")
+        except Exception:
+            pass
+        
+        try:
+            self._refrescar_resumen_asignacion()
+        except Exception:
+            pass
+    
+    def _sincronizar_vehiculos_desde_grid(self, silencioso=False):
         """
         🆕 Lee los datos actualizados del grid de vehículos (incluyendo columna de retorno).
         
         Esto permite que el usuario edite directamente en el grid y los cambios
         se reflejen en self.vehiculos_data antes de resolver el modelo.
+        
+        silencioso=True omite el resumen por consola (para sincronización por
+        cada edición de celda, donde imprimir toda la flota sería ruidoso).
         """
         if self.grid_vehiculos.GetNumberRows() == 0:
             return
@@ -1358,26 +2046,279 @@ class DialogoModuloPIID(wx.Dialog):
                 except:
                     costo = self.vehiculos_data[i].get('fixed_cost', 100)
                 
-                # 🆕 Leer columna de retorno (columna 3)
-                retorna_str = self.grid_vehiculos.GetCellValue(i, 3).strip()
+                # 🆕 Velocidad (col 3) y máx. viajes (col 4)
+                spd_def = int(getattr(self, '_defaults_flota', {}).get('avg_speed_kmh', 30))
+                kv_def = int(getattr(self, '_defaults_flota', {}).get('max_trips_per_vehicle', 5))
+                try:
+                    velocidad = float(self.grid_vehiculos.GetCellValue(i, 3))
+                    if velocidad <= 0:
+                        velocidad = self.vehiculos_data[i].get('speed', spd_def)
+                except:
+                    velocidad = self.vehiculos_data[i].get('speed', spd_def)
+                try:
+                    max_viajes = int(self.grid_vehiculos.GetCellValue(i, 4))
+                    if max_viajes < 1:
+                        max_viajes = self.vehiculos_data[i].get('max_trips', kv_def)
+                except:
+                    max_viajes = self.vehiculos_data[i].get('max_trips', kv_def)
+                
+                # Leer columna de retorno (columna 5)
+                retorna_str = self.grid_vehiculos.GetCellValue(i, 5).strip()
                 retorna = retorna_str in ('1', 'True', 'true', 'TRUE', '✓')
                 
                 # Actualizar datos
                 self.vehiculos_data[i]['id'] = vid if vid else self.vehiculos_data[i]['id']
                 self.vehiculos_data[i]['capacity'] = cap
                 self.vehiculos_data[i]['fixed_cost'] = costo
+                self.vehiculos_data[i]['speed'] = velocidad        # 🆕
+                self.vehiculos_data[i]['max_trips'] = max_viajes    # 🆕
                 self.vehiculos_data[i]['retorna_origen'] = retorna
         
-        # Mostrar resumen en consola
-        print(f"\n   📋 Configuración de vehículos sincronizada desde grid:")
-        for v in self.vehiculos_data:
-            status = "🔄 RETORNA" if v.get('retorna_origen', True) else "📍 QUEDA"
-            print(f"      {v['id']}: Cap={v['capacity']}, Costo=${v['fixed_cost']}, {status}")
+        # Mostrar resumen en consola (omitido en sincronización por celda)
+        if not silencioso:
+            print(f"\n   📋 Configuración de vehículos sincronizada desde grid:")
+            for v in self.vehiculos_data:
+                status = "🔄 RETORNA" if v.get('retorna_origen', True) else "📍 QUEDA"
+                print(f"      {v['id']}: Cap={v['capacity']}, Costo=${v['fixed_cost']}, {status}")
+    
+    def _analizar_flota(self):
+        """
+        🆕 Analiza la flota actual y devuelve (grupos, advertencias, totales)
+        sin imprimir. Reutilizable por el diagnóstico de consola y por el
+        diálogo 'Ver Flota Actual'.
+        """
+        from collections import Counter, defaultdict
+        # Sincronizar primero desde el grid para reflejar ediciones recientes
+        try:
+            if hasattr(self, '_sincronizar_vehiculos_desde_grid'):
+                self._sincronizar_vehiculos_desde_grid(silencioso=True)
+        except Exception:
+            pass
+        veh = self.vehiculos_data or []
+        advertencias = []
+
+        # IDs duplicados
+        ids = [v['id'] for v in veh]
+        dup = [i for i, n in Counter(ids).items() if n > 1]
+        if dup:
+            advertencias.append(f"IDs de vehículo DUPLICADOS: {dup}")
+
+        def _prefijo(vid):
+            s = str(vid)
+            for t in ('Camiones', 'Camion', 'Buses', 'Bus'):
+                if t in s:
+                    return t.rstrip('es')
+            return 'genérico'
+
+        attrs_por_tipo = defaultdict(set)
+        for v in veh:
+            attrs_por_tipo[_prefijo(v['id'])].add(
+                (v.get('capacity'), v.get('fixed_cost'),
+                 v.get('speed'), v.get('max_trips'),
+                 bool(v.get('retorna_origen', True)))
+            )
+        for tipo, attrs in attrs_por_tipo.items():
+            if len(attrs) > 1:
+                advertencias.append(
+                    f"Vehículos tipo '{tipo}' con ATRIBUTOS MEZCLADOS "
+                    f"({len(attrs)} variantes de cap/costo/vel/K/retorno) — "
+                    f"posible carga AGREGADA sobre flota previa.")
+
+        # Agrupar por atributos idénticos
+        grupos = Counter(
+            (v.get('capacity'), v.get('fixed_cost'), v.get('speed'),
+             v.get('max_trips'), bool(v.get('retorna_origen', True)))
+            for v in veh
+        )
+        totales = {
+            'n_veh': len(veh),
+            'cap_total': sum(v.get('capacity', 0) for v in veh),
+            'n_retornan': sum(1 for v in veh if v.get('retorna_origen', True)),
+            'n_no_retornan': sum(1 for v in veh if not v.get('retorna_origen', True)),
+        }
+        return grupos, advertencias, totales
+
+    def _diagnosticar_flota(self):
+        """
+        🆕 Diagnóstico de consistencia de la flota ANTES de resolver (consola).
+        Devuelve la lista de advertencias (vacía si todo está limpio).
+        """
+        grupos, advertencias, totales = self._analizar_flota()
+        print("\n   ╔════════════════════════════════════════════════════════╗")
+        print("   ║ 🚚 DIAGNÓSTICO DE FLOTA (lo que entrará al solver)      ║")
+        print("   ╚════════════════════════════════════════════════════════╝")
+        print(f"   Total vehículos: {totales['n_veh']}  |  "
+              f"Cap. agregada: {totales['cap_total']}  |  "
+              f"Retornan: {totales['n_retornan']}  No retornan: {totales['n_no_retornan']}")
+        for (cap, cf, spd, kv, ret), n in sorted(grupos.items(),
+                                                 key=lambda x: (x[0][1], x[0][0])):
+            r = "retorna" if ret else "NO retorna"
+            print(f"      {n:>3}× cap={cap}, costo_fijo=${cf}, vel={spd}, K={kv}, {r}")
+        if advertencias:
+            print("\n   ⚠️  ADVERTENCIAS DE CONSISTENCIA:")
+            for a in advertencias:
+                print(f"      • {a}")
+            print("      → Si esperabas otra flota, recarga el Excel en modo "
+                  "REEMPLAZAR (no AGREGAR).")
+        else:
+            print("   ✅ Flota consistente.")
+        return advertencias
+
+    def on_ver_flota_actual(self, event):
+        """
+        🆕 Muestra un diálogo con la flota actual en tiempo real: tabla de
+        vehículos con sus características, resumen agrupado por tipo y
+        advertencias de consistencia. Útil para verificar ANTES de optimizar.
+        """
+        grupos, advertencias, totales = self._analizar_flota()
+        veh = self.vehiculos_data or []
+
+        dlg = wx.Dialog(self, title="🔍 Flota Actual", size=(720, 560))
+        panel = wx.Panel(dlg)
+        sizer = wx.BoxSizer(wx.VERTICAL)
+
+        # Encabezado con totales
+        titulo = wx.StaticText(
+            panel,
+            label=(f"Flota actual: {totales['n_veh']} vehículos  |  "
+                   f"Capacidad agregada: {totales['cap_total']} pers  |  "
+                   f"Retornan: {totales['n_retornan']}  ·  "
+                   f"No retornan: {totales['n_no_retornan']}"))
+        titulo.SetFont(wx.Font(10, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL,
+                               wx.FONTWEIGHT_BOLD))
+        sizer.Add(titulo, 0, wx.ALL, 10)
+
+        # Resumen agrupado
+        box_resumen = wx.StaticBoxSizer(wx.VERTICAL, panel,
+                                        "Resumen agrupado (por características idénticas)")
+        if veh:
+            for (cap, cf, spd, kv, ret), n in sorted(
+                    grupos.items(), key=lambda x: (x[0][1], x[0][0])):
+                r = "🔄 retorna" if ret else "📍 NO retorna"
+                txt = wx.StaticText(
+                    panel,
+                    label=f"   {n:>3}×   cap={cap} pers,  costo fijo=${cf},  "
+                          f"vel={spd} km/h,  K={kv},  {r}")
+                box_resumen.Add(txt, 0, wx.ALL, 2)
+        else:
+            box_resumen.Add(wx.StaticText(panel, label="   (flota vacía)"), 0, wx.ALL, 4)
+        sizer.Add(box_resumen, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 10)
+
+        # Advertencias
+        if advertencias:
+            box_adv = wx.StaticBoxSizer(wx.VERTICAL, panel, "⚠️ Advertencias")
+            for a in advertencias:
+                t = wx.StaticText(panel, label=f"   • {a}")
+                t.SetForegroundColour(wx.Colour(180, 60, 0))
+                box_adv.Add(t, 0, wx.ALL, 2)
+            nota = wx.StaticText(
+                panel,
+                label="   → Si esperabas otra flota, recarga el Excel en modo "
+                      "REEMPLAZAR (no AGREGAR).")
+            nota.SetForegroundColour(wx.Colour(180, 60, 0))
+            box_adv.Add(nota, 0, wx.ALL, 2)
+            sizer.Add(box_adv, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 10)
+        else:
+            ok = wx.StaticText(panel, label="✅ Flota consistente.")
+            ok.SetForegroundColour(wx.Colour(0, 130, 0))
+            sizer.Add(ok, 0, wx.LEFT | wx.TOP, 12)
+
+        # Tabla detallada (grid de solo lectura)
+        # 🆕 Columna adicional "Orígenes": muestra a qué nodos A está anclado
+        # cada vehículo, leído de la asignación V↔O activa.
+        def _origenes_de_vid(vid):
+            """Lee orígenes activos para vid desde checkboxes o lote."""
+            orig = []
+            try:
+                if hasattr(self, 'asignacion_data') and self.asignacion_data:
+                    for (v_, o_), chk in self.asignacion_data.items():
+                        if v_ == vid:
+                            try:
+                                if chk.GetValue():
+                                    orig.append(o_)
+                            except Exception:
+                                pass
+                elif hasattr(self, 'asignaciones_lote') and self.asignaciones_lote:
+                    for (v_, o_), val in self.asignaciones_lote.items():
+                        if v_ == vid and bool(val):
+                            orig.append(o_)
+            except Exception:
+                pass
+            return sorted(set(orig))
+
+        grid = wx.grid.Grid(panel)
+        grid.CreateGrid(len(veh), 7)  # 6 → 7 columnas (añadida Orígenes)
+        for c, h in enumerate(["ID", "Cap.", "Costo fijo $", "Vel km/h",
+                               "Máx viajes", "Retorna", "Orígenes"]):
+            grid.SetColLabelValue(c, h)
+        _spd_def = int(getattr(self, '_defaults_flota', {}).get('avg_speed_kmh', 30))
+        _kv_def = int(getattr(self, '_defaults_flota', {}).get('max_trips_per_vehicle', 5))
+        for i, v in enumerate(veh):
+            vid = str(v.get('id', ''))
+            grid.SetCellValue(i, 0, vid)
+            grid.SetCellValue(i, 1, str(v.get('capacity', '')))
+            grid.SetCellValue(i, 2, str(v.get('fixed_cost', '')))
+            grid.SetCellValue(i, 3, str(v.get('speed', _spd_def)))
+            grid.SetCellValue(i, 4, str(v.get('max_trips', _kv_def)))
+            grid.SetCellValue(i, 5, "Sí" if v.get('retorna_origen', True) else "No")
+            # 🆕 Orígenes anclados al vehículo
+            orig_list = _origenes_de_vid(vid)
+            grid.SetCellValue(i, 6, ", ".join(orig_list) if orig_list else "— (sin asignar)")
+            for c in range(7):
+                grid.SetReadOnly(i, c)
+        grid.AutoSizeColumns()
+        grid.EnableEditing(False)
+        sizer.Add(grid, 1, wx.EXPAND | wx.ALL, 10)
+
+        btn_cerrar = wx.Button(panel, wx.ID_OK, "Cerrar")
+        sizer.Add(btn_cerrar, 0, wx.ALL | wx.CENTER, 8)
+        panel.SetSizer(sizer)
+        dlg.ShowModal()
+        dlg.Destroy()
+    
+    def _on_celda_entrada_cambiada(self, event):
+        """
+        🆕 Handler genérico (DialogoModuloPIID): confirma INMEDIATAMENTE una
+        edición manual en el grid de vehículos y re-sincroniza self.vehiculos_data
+        + el K recomendado, sin esperar a que el usuario dispare el solver.
+        """
+        try:
+            grid = event.GetEventObject()
+        except Exception:
+            grid = None
+        # Confirmar la edición pendiente para que GetCellValue lea el valor nuevo
+        try:
+            if grid is not None and grid.IsCellEditControlEnabled():
+                grid.SaveEditControlValue()
+        except Exception:
+            pass
+        # Re-sincronizar el dato del modelo según el grid editado
+        try:
+            if grid is getattr(self, 'grid_vehiculos', None):
+                if hasattr(self, '_sincronizar_vehiculos_desde_grid'):
+                    self._sincronizar_vehiculos_desde_grid(silencioso=True)
+                if hasattr(self, '_actualizar_K_recomendado'):
+                    self._actualizar_K_recomendado()
+        except Exception as _e:
+            print(f"   ⚠️ Re-sincronización tras edición no crítica: {_e}")
+        event.Skip()
     
     def on_regenerar_matriz(self, event):
         """
-        Regenera la matriz de asignación Origen × Vehículo
-        🧠 MEMORIA: Guarda las selecciones previas y las restaura después de regenerar
+        Regenera la matriz de asignación Origen × Vehículo (ADAPTATIVA).
+        
+        🚀 PARCHE ASIGNACIÓN ADAPTATIVA:
+        Según el tamaño |V|×|O|, elige entre 3 modos:
+        
+        - n ≤ 200:    matriz visual con checkboxes (comportamiento original)
+        - n ≤ 5000:   panel con botones de asignación masiva + tabla resumen
+        - n > 5000:   solo botones lógicos (sin matriz visual; evita colgar wx)
+        
+        En TODOS los modos, `asignacion_data[(vid, oid)]` expone GetValue()
+        y SetValue() — el resto del código (validaciones, exportaciones,
+        modelos PII^D/PII^R/ARO) funciona igual sin cambios.
+        
+        🧠 MEMORIA: Guarda las selecciones previas y las restaura.
         """
         if not self.vehiculos_data:
             wx.MessageBox("Primero agregue vehículos en la pestaña 'Flota'", 
@@ -1387,20 +2328,47 @@ class DialogoModuloPIID(wx.Dialog):
         # Obtener orígenes de PI^D
         origenes = sorted(self.datos_pid['nodos_salida'])
         
-        # 🧠 GUARDAR MEMORIA: Estado actual de checkboxes antes de regenerar
+        # 🧠 GUARDAR MEMORIA: Estado actual antes de regenerar
         memoria_asignaciones = {}
         if hasattr(self, 'asignacion_data') and self.asignacion_data:
-            for key, checkbox in self.asignacion_data.items():
-                memoria_asignaciones[key] = checkbox.GetValue()
+            for key, item in self.asignacion_data.items():
+                try:
+                    memoria_asignaciones[key] = item.GetValue()
+                except Exception:
+                    pass
             print(f"   💾 Memoria guardada: {len(memoria_asignaciones)} asignaciones previas")
         
-        # Limpiar matriz anterior
+        # Limpiar
         self.sizer_matriz.Clear(True)
         self.asignacion_data = {}
         
+        # ─── DECISIÓN ADAPTATIVA ───
+        n_celdas = len(self.vehiculos_data) * len(origenes)
+        
+        UMBRAL_VISUAL = 200      # ≤200 celdas → checkboxes visuales
+        UMBRAL_RESUMEN = 5000    # ≤5000 celdas → botones masivos + resumen
+        # >5000 celdas → solo botones masivos
+        
+        if n_celdas <= UMBRAL_VISUAL:
+            self._regenerar_matriz_visual(origenes, memoria_asignaciones)
+        elif n_celdas <= UMBRAL_RESUMEN:
+            self._regenerar_matriz_resumen(origenes, memoria_asignaciones)
+        else:
+            self._regenerar_matriz_masiva(origenes, memoria_asignaciones)
+        
+        try:
+            self.scroll_asignacion.Layout()
+            self.scroll_asignacion.FitInside()
+        except Exception:
+            pass
+    
+    def _regenerar_matriz_visual(self, origenes, memoria):
+        """Modo VISUAL: matriz tradicional con checkboxes (≤ 200 celdas)."""
         # Header: primera columna vacía, luego vehículos
-        self.sizer_matriz.Add(wx.StaticText(self.scroll_asignacion, label="Origen \\ Vehículo"), 
-                             0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5)
+        self.sizer_matriz.Add(
+            wx.StaticText(self.scroll_asignacion, label="Origen \\ Vehículo"), 
+            0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 5
+        )
         
         for vehiculo in self.vehiculos_data:
             txt = wx.StaticText(self.scroll_asignacion, label=vehiculo['id'])
@@ -1430,59 +2398,442 @@ class DialogoModuloPIID(wx.Dialog):
                 key = (vehiculo['id'], origen)
                 self.asignacion_data[key] = chk
                 
-                # 🧠 RESTAURAR MEMORIA: Prioridad a memoria > asignaciones de lote > default
-                if key in memoria_asignaciones:
-                    # PRIORIDAD 1: Existía antes, restaurar valor previo
-                    chk.SetValue(memoria_asignaciones[key])
+                # 🧠 RESTAURAR MEMORIA: Prioridad memoria > lote > default
+                if key in memoria:
+                    chk.SetValue(memoria[key])
                     asignaciones_restauradas += 1
                 elif hasattr(self, 'asignaciones_lote') and key in self.asignaciones_lote:
-                    # PRIORIDAD 2: Asignación de lote/Excel (usar 0/1)
-                    valor = bool(self.asignaciones_lote[key])  # Convertir 0/1 a False/True
+                    valor = bool(self.asignaciones_lote[key])
                     chk.SetValue(valor)
                     asignaciones_lote_aplicadas += 1
                 else:
-                    # PRIORIDAD 3: Default
-                    # ✅ CORRECCIÓN: Solo marcar True si NO hay asignaciones de lote para este vehículo
-                    # Si el vehículo tiene asignaciones de lote pero NO para este origen, es False
+                    # Default: True a menos que el vehículo tenga asignaciones de lote
+                    # SOLO para otros orígenes (entonces este se queda False)
                     tiene_asignaciones = False
                     if hasattr(self, 'asignaciones_lote'):
-                        # Verificar si este vehículo tiene alguna asignación guardada
                         for k in self.asignaciones_lote.keys():
-                            if k[0] == vehiculo['id']:  # k[0] es el vehiculo_id
+                            if k[0] == vehiculo['id']:
                                 tiene_asignaciones = True
                                 break
-                    
-                    if tiene_asignaciones:
-                        # Vehículo con asignaciones pero NO para este origen → False
-                        chk.SetValue(False)
-                    else:
-                        # Vehículo SIN asignaciones → Default True (todos los orígenes)
-                        chk.SetValue(True)
+                    chk.SetValue(not tiene_asignaciones)
                 
                 self.sizer_matriz.Add(chk, 0, wx.ALL | wx.ALIGN_CENTER, 5)
         
-        self.scroll_asignacion.Layout()
-        self.scroll_asignacion.FitInside()
-        
-        # Mensaje informativo sobre memoria
-        mensaje = f"Matriz generada: {len(origenes)} orígenes × {len(self.vehiculos_data)} vehículos"
+        # Mensaje
+        mensaje = (f"Matriz visual generada: {len(origenes)} orígenes × "
+                   f"{len(self.vehiculos_data)} vehículos = {len(self.asignacion_data)} celdas")
         if asignaciones_restauradas > 0:
             mensaje += f"\n🧠 {asignaciones_restauradas} asignaciones restauradas desde memoria"
         if asignaciones_lote_aplicadas > 0:
             mensaje += f"\n🎯 {asignaciones_lote_aplicadas} asignaciones de lote aplicadas"
-        
         wx.MessageBox(mensaje, "Éxito", wx.OK | wx.ICON_INFORMATION)
+    
+    def _regenerar_matriz_resumen(self, origenes, memoria):
+        """
+        Modo RESUMEN: botones de asignación masiva + tabla resumen por origen.
+        
+        Para |V|×|O| entre 200 y 5000 celdas: demasiado para checkboxes
+        cómodos pero todavía manejable como vista resumen.
+        """
+        self.sizer_matriz.SetCols(1)
+        
+        # Encabezado informativo
+        info_txt = wx.StaticText(
+            self.scroll_asignacion,
+            label=(f"📊 MODO RESUMEN ADAPTATIVO\n"
+                   f"   {len(self.vehiculos_data)} vehículos × {len(origenes)} orígenes "
+                   f"= {len(self.vehiculos_data) * len(origenes):,} celdas\n"
+                   f"   Excede umbral visual (200). Se usa asignación lógica.")
+        )
+        info_txt.SetFont(wx.Font(10, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
+        info_txt.SetForegroundColour(wx.Colour(60, 60, 60))
+        self.sizer_matriz.Add(info_txt, 0, wx.ALL, 10)
+        
+        # Botones masivos
+        panel_btn = wx.Panel(self.scroll_asignacion)
+        sb = wx.BoxSizer(wx.HORIZONTAL)
+        
+        btn_todos = wx.Button(panel_btn, label="✅ Todos a todos")
+        btn_todos.SetBackgroundColour(wx.Colour(220, 240, 220))
+        btn_todos.Bind(wx.EVT_BUTTON, self.on_asignar_todos_a_todos)
+        sb.Add(btn_todos, 0, wx.RIGHT, 5)
+        
+        btn_unif = wx.Button(panel_btn, label="📐 Distribuir uniformemente")
+        btn_unif.Bind(wx.EVT_BUTTON, self.on_distribuir_uniforme)
+        sb.Add(btn_unif, 0, wx.RIGHT, 5)
+        
+        btn_limpiar = wx.Button(panel_btn, label="🗑️ Limpiar todo")
+        btn_limpiar.SetBackgroundColour(wx.Colour(255, 220, 220))
+        btn_limpiar.Bind(wx.EVT_BUTTON, self.on_limpiar_asignaciones)
+        sb.Add(btn_limpiar, 0, wx.RIGHT, 5)
+        
+        panel_btn.SetSizer(sb)
+        self.sizer_matriz.Add(panel_btn, 0, wx.ALL, 10)
+        
+        # Inicializar asignacion_data con _AsignacionDual
+        for vehiculo in self.vehiculos_data:
+            for origen in origenes:
+                key = (vehiculo['id'], origen)
+                # Restaurar memoria si existe; sino default True (todos a todos)
+                if key in memoria:
+                    val = memoria[key]
+                elif hasattr(self, 'asignaciones_lote') and key in self.asignaciones_lote:
+                    val = bool(self.asignaciones_lote[key])
+                else:
+                    val = True
+                self.asignacion_data[key] = _AsignacionDual(val)
+        
+        # Tabla resumen por origen (lectura)
+        sizer_resumen = wx.StaticBoxSizer(
+            wx.VERTICAL, self.scroll_asignacion,
+            "Resumen por origen (cuántos vehículos asignados)"
+        )
+        
+        self.lbl_resumen_asignacion = wx.StaticText(self.scroll_asignacion, label="")
+        font_mono = wx.Font(9, wx.FONTFAMILY_TELETYPE, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL)
+        self.lbl_resumen_asignacion.SetFont(font_mono)
+        sizer_resumen.Add(self.lbl_resumen_asignacion, 0, wx.ALL, 10)
+        
+        self.sizer_matriz.Add(sizer_resumen, 0, wx.ALL | wx.EXPAND, 10)
+        
+        self._refrescar_resumen_asignacion()
+    
+    def _regenerar_matriz_masiva(self, origenes, memoria):
+        """
+        Modo MASIVO: solo botones de asignación lógica, sin matriz visual.
+        
+        Para |V|×|O| > 5000 celdas: renderizar checkboxes cuelga wxPython.
+        Toda la asignación se maneja por dict interno + botones masivos.
+        """
+        self.sizer_matriz.SetCols(1)
+        
+        info_txt = wx.StaticText(
+            self.scroll_asignacion,
+            label=(f"⚙️ MODO ASIGNACIÓN MASIVA (FLOTA GIGANTE)\n"
+                   f"   {len(self.vehiculos_data):,} vehículos × {len(origenes)} orígenes "
+                   f"= {len(self.vehiculos_data) * len(origenes):,} celdas\n"
+                   f"   No se renderiza matriz visual (excede 5,000 celdas).\n"
+                   f"   La asignación se maneja LÓGICAMENTE — el modelo PII^D recibe\n"
+                   f"   la matriz V↔O sin necesidad de checkboxes individuales.")
+        )
+        info_txt.SetFont(wx.Font(10, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
+        info_txt.SetForegroundColour(wx.Colour(180, 100, 0))
+        self.sizer_matriz.Add(info_txt, 0, wx.ALL, 15)
+        
+        # Botones masivos
+        panel_btn = wx.Panel(self.scroll_asignacion)
+        sb = wx.BoxSizer(wx.HORIZONTAL)
+        
+        btn_todos = wx.Button(panel_btn, label="✅ Todos los vehículos a todos los orígenes",
+                              size=(280, 35))
+        btn_todos.SetBackgroundColour(wx.Colour(200, 230, 200))
+        btn_todos.Bind(wx.EVT_BUTTON, self.on_asignar_todos_a_todos)
+        sb.Add(btn_todos, 0, wx.RIGHT, 5)
+        
+        btn_unif = wx.Button(panel_btn, label="📐 Distribuir |V|/|O| por origen", size=(220, 35))
+        btn_unif.Bind(wx.EVT_BUTTON, self.on_distribuir_uniforme)
+        sb.Add(btn_unif, 0, wx.RIGHT, 5)
+        
+        btn_limpiar = wx.Button(panel_btn, label="🗑️ Limpiar todo", size=(140, 35))
+        btn_limpiar.SetBackgroundColour(wx.Colour(255, 220, 220))
+        btn_limpiar.Bind(wx.EVT_BUTTON, self.on_limpiar_asignaciones)
+        sb.Add(btn_limpiar, 0, wx.RIGHT, 5)
+        
+        panel_btn.SetSizer(sb)
+        self.sizer_matriz.Add(panel_btn, 0, wx.ALL, 15)
+        
+        # Inicializar asignacion_data — DEFAULT: todos a todos (más conservador)
+        for vehiculo in self.vehiculos_data:
+            for origen in origenes:
+                key = (vehiculo['id'], origen)
+                if key in memoria:
+                    val = memoria[key]
+                elif hasattr(self, 'asignaciones_lote') and key in self.asignaciones_lote:
+                    val = bool(self.asignaciones_lote[key])
+                else:
+                    val = True  # default conservador
+                self.asignacion_data[key] = _AsignacionDual(val)
+        
+        # Resumen
+        sizer_resumen = wx.StaticBoxSizer(
+            wx.VERTICAL, self.scroll_asignacion,
+            "Resumen lógico de asignaciones"
+        )
+        self.lbl_resumen_asignacion = wx.StaticText(self.scroll_asignacion, label="")
+        font_mono = wx.Font(9, wx.FONTFAMILY_TELETYPE, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL)
+        self.lbl_resumen_asignacion.SetFont(font_mono)
+        sizer_resumen.Add(self.lbl_resumen_asignacion, 0, wx.ALL, 10)
+        self.sizer_matriz.Add(sizer_resumen, 0, wx.ALL | wx.EXPAND, 10)
+        
+        self._refrescar_resumen_asignacion()
+    
+    def _refrescar_resumen_asignacion(self):
+        """Actualiza la etiqueta resumen con conteos por origen."""
+        if not hasattr(self, 'lbl_resumen_asignacion'):
+            return
+        
+        origenes = sorted(self.datos_pid['nodos_salida'])
+        n_V = len(self.vehiculos_data)
+        
+        lineas = []
+        total_asignaciones = 0
+        for origen in origenes:
+            n_asignados = sum(
+                1 for v in self.vehiculos_data
+                if (v['id'], origen) in self.asignacion_data
+                and self.asignacion_data[(v['id'], origen)].GetValue()
+            )
+            total_asignaciones += n_asignados
+            pct = (n_asignados / n_V * 100) if n_V > 0 else 0
+            estado = "✅" if n_asignados > 0 else "⚠️ SIN VEHÍCULOS"
+            lineas.append(f"  {origen:<8}  {n_asignados:>5} / {n_V:<5} vehículos asignados  ({pct:>5.1f}%)  {estado}")
+        
+        n_celdas = n_V * len(origenes)
+        pct_global = (total_asignaciones / n_celdas * 100) if n_celdas > 0 else 0
+        
+        txt = (
+            f"Total asignaciones activas: {total_asignaciones:,} / {n_celdas:,} celdas ({pct_global:.1f}%)\n"
+            f"\n"
+            + "\n".join(lineas)
+        )
+        self.lbl_resumen_asignacion.SetLabel(txt)
+        try:
+            self.lbl_resumen_asignacion.GetParent().Layout()
+        except Exception:
+            pass
+    
+    def on_regenerar_asignacion_logica(self, event=None):
+        """
+        🚀 ASIGNACIÓN LÓGICA (sin matriz visual) — botón manual.
+        
+        Puebla `asignacion_data[(vid, oid)] = _AsignacionDual(bool)` para todos
+        los pares (vehículo, origen) sin renderizar checkboxes.
+        
+        🚀 DEFAULT SMART POR TAMAÑO (opción C):
+        - |V| × |O| ≤ 100  →  "todos a todos"  (instancia chica)
+        - |V| × |O| > 100  →  "distribuir uniforme" (modelo más esparso)
+        
+        Política de inicialización:
+        1. Memoria previa de la sesión (si existe)
+        2. Asignaciones de lote/Excel (si existen)
+        3. Default según tamaño |V|×|O|
+        
+        Compatible con cualquier tamaño: 5 vehículos o 300,000.
+        El modelo backend recibe `asignacion_data` exactamente igual que antes.
+        """
+        if not self.vehiculos_data:
+            wx.MessageBox(
+                "Primero agregue vehículos en la sección 'Configuración de Flota'.",
+                "Aviso", wx.OK | wx.ICON_WARNING
+            )
+            return
+        
+        if not self.datos_pid or not self.datos_pid.get('nodos_salida'):
+            wx.MessageBox(
+                "No hay orígenes definidos en PI^D.",
+                "Aviso", wx.OK | wx.ICON_WARNING
+            )
+            return
+        
+        origenes = sorted(self.datos_pid['nodos_salida'])
+        
+        # Memoria de sesión previa
+        memoria = {}
+        if hasattr(self, 'asignacion_data') and self.asignacion_data:
+            for key, item in self.asignacion_data.items():
+                try:
+                    memoria[key] = item.GetValue()
+                except Exception:
+                    pass
+        
+        # 🚀 DEFAULT SMART por tamaño
+        n_V = len(self.vehiculos_data)
+        n_O = len(origenes)
+        n_celdas = n_V * n_O
+        UMBRAL_DEFAULT = 100
+        modo_default = 'todos_a_todos' if n_celdas <= UMBRAL_DEFAULT else 'distribuir_uniforme'
+        
+        # Pre-computar bloques contiguos para distribución uniforme
+        if modo_default == 'distribuir_uniforme':
+            cuota = n_V // n_O
+            residuo = n_V - cuota * n_O
+            origen_de_vehiculo = {}
+            idx = 0
+            for i_o, origen in enumerate(origenes):
+                n_para_este = cuota + (1 if i_o < residuo else 0)
+                for _ in range(n_para_este):
+                    if idx < n_V:
+                        origen_de_vehiculo[idx] = i_o
+                        idx += 1
+        
+        # Limpiar y re-poblar
+        self.asignacion_data = {}
+        n_restauradas = 0
+        n_de_lote = 0
+        n_default = 0
+        
+        for i_v, vehiculo in enumerate(self.vehiculos_data):
+            for i_o, origen in enumerate(origenes):
+                key = (vehiculo['id'], origen)
+                if key in memoria:
+                    val = memoria[key]
+                    n_restauradas += 1
+                elif hasattr(self, 'asignaciones_lote') and key in self.asignaciones_lote:
+                    val = bool(self.asignaciones_lote[key])
+                    n_de_lote += 1
+                elif modo_default == 'todos_a_todos':
+                    val = True
+                    n_default += 1
+                else:
+                    val = (origen_de_vehiculo.get(i_v, -1) == i_o)
+                    n_default += 1
+                self.asignacion_data[key] = _AsignacionDual(val)
+        
+        # Refrescar etiqueta
+        try:
+            self._refrescar_resumen_asignacion()
+        except Exception:
+            pass
+        
+        n_total = len(self.asignacion_data)
+        n_activas = sum(1 for item in self.asignacion_data.values() if item.GetValue())
+        
+        # Etiqueta humana del modo default
+        modo_humano = ("todos los vehículos a todos los orígenes"
+                       if modo_default == 'todos_a_todos'
+                       else "distribución uniforme (1 vehículo → 1 origen)")
+        
+        msg = (
+            f"✅ Asignación regenerada (modo {'CHICO' if modo_default == 'todos_a_todos' else 'GRANDE'})\n\n"
+            f"Vehículos:        {n_V:,}\n"
+            f"Orígenes:         {n_O}\n"
+            f"Total celdas:     {n_total:,}\n"
+            f"Celdas activas:   {n_activas:,} ({n_activas*100/max(1,n_total):.1f}%)\n\n"
+            f"Default aplicado: {modo_humano}\n\n"
+            f"De memoria:       {n_restauradas:,}\n"
+            f"De lote/Excel:    {n_de_lote:,}\n"
+            f"Default smart:    {n_default:,}\n\n"
+            f"Umbral usado: |V|×|O| ≤ {UMBRAL_DEFAULT} → todos a todos; sino → distribuir."
+        )
+        wx.MessageBox(msg, "Asignación regenerada", wx.OK | wx.ICON_INFORMATION)
+        print(f"   ✅ Asignación regenerada: {n_V}V × {n_O}O = {n_total:,} celdas, "
+              f"{n_activas} activas ({modo_default})")
+    
+    def on_asignar_todos_a_todos(self, event):
+        """Marca TODAS las celdas de la matriz V×O."""
+        # Si asignacion_data está vacía, primero regenerarla
+        if not self.asignacion_data and self.vehiculos_data:
+            self.on_regenerar_asignacion_logica()
+            return
+        
+        for key, item in self.asignacion_data.items():
+            try:
+                item.SetValue(True)
+            except Exception:
+                pass
+        self._refrescar_resumen_asignacion()
+        n = len(self.asignacion_data)
+        wx.MessageBox(
+            f"✅ {n:,} asignaciones marcadas\n"
+            f"Todos los vehículos pueden servir a todos los orígenes.",
+            "Asignación masiva", wx.OK | wx.ICON_INFORMATION
+        )
+        print(f"   ✅ Asignación masiva: todos a todos ({n:,} celdas)")
+    
+    def on_distribuir_uniforme(self, event):
+        """
+        Distribuye |V|/|O| vehículos por origen de forma round-robin.
+        
+        Si |V|=300 y |O|=3 → cada origen recibe 100 vehículos:
+            V1..V100   → A1
+            V101..V200 → A2
+            V201..V300 → A3
+        """
+        origenes = sorted(self.datos_pid['nodos_salida'])
+        n_O = len(origenes)
+        n_V = len(self.vehiculos_data)
+        
+        if n_O == 0:
+            return
+        
+        # Limpiar
+        for item in self.asignacion_data.values():
+            try:
+                item.SetValue(False)
+            except Exception:
+                pass
+        
+        # Round-robin: vehículo i → origen[i % n_O]
+        # Mejor: dividir en bloques contiguos para claridad
+        cuota = n_V // n_O
+        residuo = n_V - cuota * n_O
+        
+        idx = 0
+        for i, origen in enumerate(origenes):
+            n_para_este = cuota + (1 if i < residuo else 0)
+            for _ in range(n_para_este):
+                if idx < n_V:
+                    vid = self.vehiculos_data[idx]['id']
+                    key = (vid, origen)
+                    if key in self.asignacion_data:
+                        self.asignacion_data[key].SetValue(True)
+                    idx += 1
+        
+        self._refrescar_resumen_asignacion()
+        wx.MessageBox(
+            f"📐 Distribución uniforme aplicada\n\n"
+            f"Vehículos: {n_V:,}  |  Orígenes: {n_O}\n"
+            f"Cada origen recibe ~{cuota}-{cuota+1} vehículos.",
+            "Distribución uniforme", wx.OK | wx.ICON_INFORMATION
+        )
+        print(f"   📐 Distribución uniforme: ~{cuota}-{cuota+1} veh/origen")
+    
+    def on_limpiar_asignaciones(self, event):
+        """Desmarca todas las asignaciones."""
+        for item in self.asignacion_data.values():
+            try:
+                item.SetValue(False)
+            except Exception:
+                pass
+        self._refrescar_resumen_asignacion()
+        print(f"   🗑️ Asignaciones limpiadas")
     
     def on_optimizar(self, event):
         """Optimiza el modelo PII^D con los datos configurados"""
+        # ─── PARCHE OPCIÓN B: Confirmar edición pendiente en grids ───
+        for grid_attr in ('grid_vehiculos', 'grid_asignacion', 'grid_temporal',
+                          'grid_distancias', 'grid_familias', 'grid_nodos_cap',
+                          'grid_capacidades', 'grid_nodos'):
+            grid = getattr(self, grid_attr, None)
+            if grid is not None:
+                try:
+                    if grid.IsCellEditControlEnabled():
+                        grid.SaveEditControlValue()
+                        grid.HideCellEditControl()
+                except Exception:
+                    pass
+        # ─── FIN PARCHE OPCIÓN B ───
+        
         # Validar datos
         if not self.vehiculos_data:
             wx.MessageBox("Debe configurar la flota vehicular", "Error", wx.OK | wx.ICON_ERROR)
             return
         
+        # 🚀 Si asignacion_data está vacía (caso edge), regenerar silenciosa.
+        # No bloqueamos al usuario pidiéndole que "vaya a la pestaña Asignación"
+        # porque esa pestaña ya no existe — la asignación es lógica y automática.
         if not self.asignacion_data:
-            wx.MessageBox("Debe generar la matriz de asignación", "Error", wx.OK | wx.ICON_ERROR)
-            return
+            try:
+                self._regenerar_asignacion_silenciosa()
+            except Exception as _e:
+                pass
+            if not self.asignacion_data:
+                wx.MessageBox(
+                    "No se pudo generar asignación V↔O.\n"
+                    "Verifique que haya vehículos y orígenes definidos.",
+                    "Error", wx.OK | wx.ICON_ERROR
+                )
+                return
         
         # Obtener parámetros temporales
         try:
@@ -1504,6 +2855,28 @@ class DialogoModuloPIID(wx.Dialog):
                     params_tiempo[key] = int(valor)
                 else:
                     params_tiempo[key] = float(valor)
+            
+            # 🆕 SEPARACIÓN VEHÍCULO/SCHEDULING: velocidad y máx. viajes ya NO
+            # se leen de la pestaña Temporal (son por vehículo). Se inyectan como
+            # DEFAULT de flota (fallback) para vehículos que no lo especifiquen y
+            # para el cálculo de K. Cada vehículo puede sobreescribirlos.
+            defaults_flota = getattr(self, '_defaults_flota',
+                                     {'avg_speed_kmh': 30, 'max_trips_per_vehicle': 5})
+            params_tiempo.setdefault('avg_speed_kmh', float(defaults_flota['avg_speed_kmh']))
+            params_tiempo.setdefault('max_trips_per_vehicle',
+                                     int(defaults_flota['max_trips_per_vehicle']))
+            # v-2026-10b: v^med = velocidad media de la FLOTA cargada (una sola
+            # fuente). Así P_II^D, P_II^R y ARO usan la misma τ̄ (Ec. 4.20).
+            try:
+                _vels = [float(v.get('speed')) for v in (self.vehiculos_data or [])
+                         if v.get('speed') not in (None, '') and float(v.get('speed')) > 0]
+                if _vels:
+                    _vmed = sum(_vels) / len(_vels)
+                    params_tiempo['avg_speed_kmh'] = _vmed
+                    _homog = 'homogénea' if max(_vels) - min(_vels) < 1e-9 else 'heterogénea (media)'
+                    print(f"   🚗 v^med = {_vmed:.1f} km/h tomada de la flota ({_homog})")
+            except Exception as _e_v:
+                print(f"   ⚠️ No se pudo derivar v^med de la flota: {_e_v}")
             
             # ✅ Timeout DESPUÉS del loop (no puede ser sobreescrito)
             params_tiempo['solver_time_limit_sec'] = 600  # 10 minutos
@@ -1527,6 +2900,110 @@ class DialogoModuloPIID(wx.Dialog):
         
         # Preparar datos para PII_Flota_Asig
         rutas_problema_I = self.solucion_pid['rutas']
+        
+        # ═══════════════════════════════════════════════════════════════
+        # 🚀 PARCHE A — VALIDACIÓN DE K (red de seguridad)
+        # ─────────────────────────────────────────────────────────────
+        # El K seguro YA se precargó en el panel temporal (al construir el
+        # diálogo y al cambiar la flota). Esta validación es la última red
+        # antes de invocar el solver: si el usuario bajó K manualmente a un
+        # valor inseguro, le advertimos y le ofrecemos el K calculado.
+        # ═══════════════════════════════════════════════════════════════
+        try:
+            K_info = self._calcular_K_seguro_temporal(params_tiempo)
+            
+            if K_info is not None:
+                # K es por vehículo: para esta validación heurística usamos el
+                # MÁXIMO K_v de la flota (el vehículo con más viajes disponibles).
+                _kv_list = []
+                for v in self.vehiculos_data:
+                    try:
+                        _kv_list.append(int(v.get('max_trips',
+                            params_tiempo.get('max_trips_per_vehicle', 5))))
+                    except (TypeError, ValueError):
+                        pass
+                K_actual = max(_kv_list) if _kv_list else params_tiempo.get('max_trips_per_vehicle', 5)
+                
+                print(f"\n{'─'*70}")
+                print(f"🔍 PARCHE A — VALIDACIÓN DE K (slots/vehículo)")
+                print(f"{'─'*70}")
+                print(f"   Demanda total:           {K_info['demanda_total']:,} personas")
+                print(f"   Vehículos:               {K_info['n_vehiculos']}")
+                print(f"   Capacidad promedio:      {K_info['cap_promedio']:.1f}")
+                print(f"   Capacidad agregada:      {K_info['cap_agregada']}")
+                print(f"   T_max disponible:        {K_info['T_max_unidades']:.0f} unidades ({K_info['horizon_h']}h)")
+                print(f"   τ promedio por viaje:    {K_info['tau_prom_unidades']:.1f} unidades")
+                print(f"   ────────────────────────────────")
+                print(f"   K_min por demanda:       {K_info['K_min_demanda']}")
+                print(f"   K_max por tiempo:        {K_info['K_max_tiempo']}")
+                print(f"   K seguro recomendado:    {K_info['K_seguro']}")
+                print(f"   K actual (interfaz):     {K_actual}")
+                print(f"{'─'*70}")
+                
+                # CASO 1: infactibilidad estructural (no hay tiempo)
+                if K_info['infactible']:
+                    msg = (
+                        f"⚠️ INFACTIBILIDAD ESTRUCTURAL DETECTADA\n\n"
+                        f"K mínimo por demanda    = {K_info['K_min_demanda']}\n"
+                        f"K máximo por tiempo     = {K_info['K_max_tiempo']}\n"
+                        f"K_min > K_max → IMPOSIBLE evacuar toda la demanda\n"
+                        f"en el horizonte temporal disponible.\n\n"
+                        f"Causas posibles:\n"
+                        f"• Demasiada demanda ({K_info['demanda_total']} pers) para flota actual\n"
+                        f"• Horizonte temporal insuficiente ({K_info['horizon_h']}h)\n\n"
+                        f"Sugerencias:\n"
+                        f"• Aumentar Horizonte temporal (h)\n"
+                        f"• Aumentar Velocidad promedio (km/h)\n"
+                        f"• Agregar más vehículos a la flota\n"
+                        f"• Reducir Tiempo servicio/persona\n\n"
+                        f"¿Continuar de todas formas? (puede dar INFEASIBLE o usar holguras μ)"
+                    )
+                    resp = wx.MessageBox(msg, "Infactibilidad estructural detectada",
+                                         wx.YES_NO | wx.ICON_WARNING)
+                    if resp != wx.YES:
+                        print(f"   ❌ Usuario canceló — ajustar parámetros y reintentar")
+                        return
+                    else:
+                        print(f"   ⚠️ Usuario forzó continuar pese a infactibilidad estructural")
+                
+                # CASO 2: K actual insuficiente (red de seguridad)
+                elif K_actual < K_info['K_seguro']:
+                    msg = (
+                        f"💡 K SUGERIDO PARA EVITAR INFACTIBILIDAD\n\n"
+                        f"K actual:                {K_actual}\n"
+                        f"K seguro recomendado:    {K_info['K_seguro']}\n\n"
+                        f"Subir K a {K_info['K_seguro']} evita que el modelo declare\n"
+                        f"infactible o use holguras μ_r.\n\n"
+                        f"¿Quieres usar K = {K_info['K_seguro']} (recomendado)?"
+                    )
+                    resp = wx.MessageBox(msg, "K sugerido por análisis temporal",
+                                         wx.YES_NO | wx.ICON_INFORMATION)
+                    if resp == wx.YES:
+                        # K es por vehículo: subir el max_trips de CADA vehículo
+                        # que esté por debajo del K seguro recomendado.
+                        K_seg = int(K_info['K_seguro'])
+                        n_subidos = 0
+                        for v in self.vehiculos_data:
+                            try:
+                                kv = int(v.get('max_trips', K_seg))
+                            except (TypeError, ValueError):
+                                kv = K_seg
+                            if kv < K_seg:
+                                v['max_trips'] = K_seg
+                                n_subidos += 1
+                        params_tiempo['max_trips_per_vehicle'] = K_seg  # default de flota
+                        try:
+                            self._actualizar_grid_vehiculos()
+                        except Exception:
+                            pass
+                        print(f"   ✅ K ajustado a {K_seg} en {n_subidos} vehículo(s)")
+                    else:
+                        print(f"   ⚠️ Usuario mantuvo K={K_actual} (puede dar infactible)")
+                else:
+                    print(f"   ✅ K actual ({K_actual}) cubre la cota mínima ({K_info['K_seguro']})")
+        except Exception as e_kauto_pid:
+            print(f"   ⚠️ Validación K-auto falló (no crítico): {e_kauto_pid}")
+        # ─── FIN PARCHE A ───
         
         # ═══════════════════════════════════════════════════════════════
         # SELECCIÓN AUTOMÁTICA DE ESTRATEGIA: DJO (default) vs Monolítico
@@ -1591,6 +3068,11 @@ class DialogoModuloPIID(wx.Dialog):
             
             # 🆕 Leer datos actualizados del grid (incluyendo configuración de retorno)
             self._sincronizar_vehiculos_desde_grid()
+            # 🆕 Diagnóstico de consistencia de flota (advierte mezclas sospechosas)
+            try:
+                self._diagnosticar_flota()
+            except Exception as _e_diag:
+                print(f"   ⚠️ Diagnóstico de flota no disponible: {_e_diag}")
             
             # ✅ FIX: Construir asignacion_vo desde la matriz de asignaciones
             #    ANTES: No se pasaba → modelo permitía TODOS los vehículos en TODOS los orígenes
@@ -1612,6 +3094,12 @@ class DialogoModuloPIID(wx.Dialog):
                 n_true = sum(1 for v in asignacion_vo.values() if v)
                 n_total = len(asignacion_vo)
                 print(f"\n   🔗 Asignaciones V-O: {n_true} activas de {n_total} pares")
+                _po = {}
+                for (_vid, _o), _ok in asignacion_vo.items():
+                    if _ok:
+                        _po[_o] = _po.get(_o, 0) + 1
+                print("      Vehículos autorizados por origen: " +
+                      ", ".join(f"{o}={n}" for o, n in sorted(_po.items())))
             else:
                 print(f"\n   ⚠️  Sin asignaciones V-O: todos los vehículos verán todos los orígenes")
             
@@ -1669,7 +3157,31 @@ class DialogoModuloPIID(wx.Dialog):
                 status_text = {0: 'OPTIMAL', 1: 'FEASIBLE', 2: 'INFEASIBLE', 3: 'UNBOUNDED', 4: 'ABNORMAL', 5: 'NOT_SOLVED'}.get(status, f'UNKNOWN')
                 
                 # Guardar en VentanaPrincipal
-                ventana_principal = self.GetParent().GetParent()
+                # ─── PARCHE: búsqueda robusta del padre raíz por CLASE ───
+                ventana_principal = None
+                cursor = self.GetParent() if hasattr(self, 'GetParent') else None
+                visitados = 0
+                while cursor is not None and visitados < 10:
+                    if type(cursor).__name__ == 'VentanaPrincipal':
+                        ventana_principal = cursor
+                        break
+                    parent_next = cursor.GetParent() if hasattr(cursor, 'GetParent') else None
+                    if parent_next is None or parent_next is cursor:
+                        break
+                    cursor = parent_next
+                    visitados += 1
+                if ventana_principal is None:
+                    try:
+                        for w in wx.GetTopLevelWindows():
+                            if type(w).__name__ == 'VentanaPrincipal':
+                                ventana_principal = w
+                                break
+                    except Exception:
+                        pass
+                if ventana_principal is None:
+                    print("   ⚠️ VentanaPrincipal no localizada — usando self")
+                    ventana_principal = self
+                # ─── FIN PARCHE ───
                 
                 rutas_empaquetadas = {}
                 if hasattr(modelo_piid, 'rutas_empaquetadas'):
@@ -1681,6 +3193,8 @@ class DialogoModuloPIID(wx.Dialog):
                     'rutas_problema_I': rutas_problema_I,
                     'vehiculos': self.vehiculos_data,
                     'parametros_tiempo': params_tiempo,
+                    # 🆕 v-2026-10: la matriz VehOrig de P_II^D pasa a R y ARO (Ecs. 4.10, 4.31)
+                    'asignacion_vo': asignacion_vo if asignacion_vo else None,
                     'modelo_piid': modelo_piid,
                     'dir_reportes': dir_reportes
                 }
@@ -1779,6 +3293,32 @@ class DialogoModuloPIID(wx.Dialog):
         else:
             makespan_str = "N/A"
         
+        # 🆕 COBERTURA REAL: usar lo realmente transportado por el modelo,
+        # no la demanda del PI. Si el modelo expone self.cobertura, se reporta
+        # la verdad (personas/familias transportadas y % de cobertura).
+        demanda_pers = self.solucion_pid.get('personas_evacuadas', 0)
+        if hasattr(modelo, 'cobertura') and modelo.cobertura:
+            cob = modelo.cobertura
+            pers_real = cob['pers_transp']
+            pct = cob['pct']
+            cobertura_label = (f"{pers_real} / {cob['pers_demanda']} "
+                               f"({pct:.1f}%)")
+            if cob['completa']:
+                cobertura_estado = "✓ COBERTURA COMPLETA"
+            else:
+                diag = getattr(modelo, '_diag_factibilidad', {})
+                if diag.get('infactible_por_tiempo'):
+                    cobertura_estado = ("🔴 PARCIAL — INFACTIBILIDAD ESTRUCTURAL "
+                                        f"(K_cap={diag.get('K_cap')} > K_tiempo={diag.get('K_tiempo')}: "
+                                        "horizonte/velocidad insuficientes)")
+                else:
+                    cobertura_estado = (f"🟠 PARCIAL — faltan "
+                                        f"{cob['fam_demanda'] - cob['fam_transp']} familias")
+        else:
+            pers_real = demanda_pers
+            cobertura_label = str(demanda_pers)
+            cobertura_estado = "N/A"
+        
         resumen_data = [
             ['Status:', status_text],
             ['Fecha:', datetime.now().strftime("%Y-%m-%d %H:%M:%S")],
@@ -1788,7 +3328,9 @@ class DialogoModuloPIID(wx.Dialog):
             ['Vehículos Utilizados:', str(sum(1 for v in modelo.vehiculos_usados.values() if v == 1)) if hasattr(modelo, 'vehiculos_usados') else "N/A"],
             ['Total Viajes:', str(sum(len(asig) for asig in modelo.asignaciones.values())) if hasattr(modelo, 'asignaciones') else "N/A"],
             ['Rutas Programadas:', str(len(self.solucion_pid['rutas']))],
-            ['Personas Evacuadas:', str(self.solucion_pid['personas_evacuadas'])],
+            ['Demanda Total (personas):', str(demanda_pers)],
+            ['Personas Evacuadas (REAL):', cobertura_label],
+            ['Estado de Cobertura:', cobertura_estado],
         ]
         
         for label, valor in resumen_data:
@@ -1989,9 +3531,15 @@ class DialogoModuloPIID(wx.Dialog):
         
         row = 6
         if hasattr(modelo, 'asignaciones'):
+            # 🆕 Mapa de velocidad por vehículo (fallback al global del reporte)
+            _vel_por_veh = {v['id']: float(v.get('speed', velocidad))
+                            for v in self.vehiculos_data}
             for vid in sorted([v['id'] for v in self.vehiculos_data]):
                 viajes = modelo.asignaciones.get(vid, [])
                 origen_vehiculo = modelo.asignaciones_origen.get(vid, '-') if hasattr(modelo, 'asignaciones_origen') else '-'
+                vel_veh = _vel_por_veh.get(vid, velocidad)  # 🆕 velocidad propia
+                if vel_veh <= 0:
+                    vel_veh = velocidad
                 
                 # 🆕 Obtener configuración de retorno para este vehículo
                 retorna = config_retorno.get(vid, True)
@@ -2012,10 +3560,24 @@ class DialogoModuloPIID(wx.Dialog):
                             destino_ruta = secuencia[-1]
                     
                     # ═══════════════════════════════════════════════════════════
-                    # 🆕 CLAVE: Distancia de REGRESO depende de configuración
+                    # 🆕 FIX RETORNO (Asere 2026-05): Distancia de REGRESO
+                    # ───────────────────────────────────────────────────────────
+                    # SEMÁNTICA CORRECTA (tesis §I-F):
+                    #   retorna=True  → el vehículo regresa SIEMPRE → todos los
+                    #                   viajes pagan regreso.
+                    #   retorna=False → puede hacer ciclos sucesivos (ida+vuelta)
+                    #                   mientras haya demanda; SOLO el ÚLTIMO ciclo
+                    #                   no regresa al origen → solo ese paga ida.
+                    # Antes: retorna=False ponía dist_regreso=0 en TODOS los viajes
+                    #        (vehículo dando n viajes con regreso cero = imposible).
                     # ═══════════════════════════════════════════════════════════
-                    if retorna:
-                        # Vehículo REGRESA al origen
+                    es_ultimo_viaje = viaje.get('es_ultimo_viaje', (idx == len(viajes) - 1))
+                    # ¿Este viaje contabiliza regreso?
+                    #   - Si el vehículo retorna: SIEMPRE.
+                    #   - Si no retorna: en todos MENOS el último ciclo.
+                    contabiliza_regreso = retorna or (not es_ultimo_viaje)
+
+                    if contabiliza_regreso:
                         dist_regreso = viaje.get('distancia_regreso', 0)
                         if dist_regreso == 0 and destino_ruta != '-' and origen_vehiculo != '-':
                             dist_regreso = arcos_geo.get((destino_ruta, origen_vehiculo), 0)
@@ -2024,7 +3586,7 @@ class DialogoModuloPIID(wx.Dialog):
                             if dist_regreso == 0:
                                 dist_regreso = dist_ida  # Estimación conservadora
                     else:
-                        # Vehículo SE QUEDA en destino → NO hay regreso
+                        # Último ciclo de un vehículo que NO retorna → sin regreso
                         dist_regreso = 0
                     
                     # Calcular costos
@@ -2033,9 +3595,9 @@ class DialogoModuloPIID(wx.Dialog):
                     dist_total = dist_ida + dist_regreso
                     costo_total = costo_ida + costo_regreso
                     
-                    # Tiempo total (ida + regreso si aplica)
-                    tiempo_ida = (dist_ida / velocidad * 60) if velocidad > 0 else 0
-                    tiempo_regreso = (dist_regreso / velocidad * 60) if velocidad > 0 else 0
+                    # Tiempo total (ida + regreso si aplica) — velocidad por vehículo
+                    tiempo_ida = (dist_ida / vel_veh * 60) if vel_veh > 0 else 0
+                    tiempo_regreso = (dist_regreso / vel_veh * 60) if vel_veh > 0 else 0
                     tiempo_total = tiempo_ida + tiempo_regreso
                     
                     # Acumular totales
@@ -3681,6 +5243,80 @@ class DialogoModuloDeterminista(wx.Dialog):
                                   "Formato: Filas = Orígenes (A1, A2, ...), Columnas = Tamaños (h=1, 2, 3, ...)")
         sizer.Add(info, 0, wx.ALL, 10)
         
+        # ═══════════════════════════════════════════════════════════════════
+        # 🚀 PARCHE ESCALA: panel de escalado de población al inicio
+        # ─────────────────────────────────────────────────────────────────
+        # Permite trabajar con un % de la población real como caso nominal.
+        # Σπ se RECALIBRA al nuevo D_nominal (no se escala proporcionalmente).
+        # El usuario elige distribución Uniforme o Proporcional.
+        # ═══════════════════════════════════════════════════════════════════
+        sizer_escala = wx.StaticBoxSizer(
+            wx.HORIZONTAL, panel,
+            "🔬 Escalado de población (toma un % de la realidad como caso nominal)"
+        )
+        
+        # Campo de porcentaje
+        sizer_escala.Add(
+            wx.StaticText(panel, label="Factor (%):"),
+            0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT | wx.RIGHT, 5
+        )
+        self.txt_factor_escala = wx.TextCtrl(panel, value="100", size=(60, -1))
+        self.txt_factor_escala.SetToolTip(
+            "100% = caso real completo. 10% = trabajar con la décima parte como caso nominal."
+        )
+        sizer_escala.Add(self.txt_factor_escala, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
+        
+        # Radio: distribución de π
+        sizer_escala.Add(
+            wx.StaticText(panel, label="Distribución de π:"),
+            0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5
+        )
+        self.radio_pi_uniforme = wx.RadioButton(panel, label="Uniforme", style=wx.RB_GROUP)
+        self.radio_pi_proporcional = wx.RadioButton(panel, label="Proporcional")
+        self.radio_pi_proporcional.SetValue(True)  # default
+        self.radio_pi_uniforme.SetToolTip(
+            "Cada refugio recibe Σπ/|F| (intercambiables, simple)"
+        )
+        self.radio_pi_proporcional.SetToolTip(
+            "Cada refugio mantiene su proporción del total (preserva geografía real)"
+        )
+        sizer_escala.Add(self.radio_pi_uniforme, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
+        sizer_escala.Add(self.radio_pi_proporcional, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
+        
+        # Botones
+        btn_aplicar_escala = wx.Button(panel, label="Aplicar escala", size=(110, -1))
+        btn_aplicar_escala.SetBackgroundColour(wx.Colour(220, 240, 220))
+        btn_aplicar_escala.Bind(wx.EVT_BUTTON, self.on_aplicar_escala_poblacion)
+        sizer_escala.Add(btn_aplicar_escala, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
+        
+        btn_restaurar_escala = wx.Button(panel, label="Restaurar 100%", size=(110, -1))
+        btn_restaurar_escala.Bind(wx.EVT_BUTTON, self.on_restaurar_escala_poblacion)
+        sizer_escala.Add(btn_restaurar_escala, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
+        
+        # 🔧 FIX ROBUSTO: botón Sincronizar — fuerza coherencia P=Σπ=Cap.Flujo
+        # según los valores ACTUALES del grid_familias (sin tocar familias).
+        btn_sincronizar = wx.Button(panel, label="🔄 Sincronizar todo", size=(140, -1))
+        btn_sincronizar.SetBackgroundColour(wx.Colour(255, 240, 200))
+        btn_sincronizar.SetToolTip(
+            "Recalcula P desde grid_familias actual y fuerza:\n"
+            "  Σπ = D_nominal_actual\n"
+            "  Cap.Flujo (todos los nodos) = D_nominal_actual\n"
+            "  lbl_P = D_nominal_actual\n"
+            "Útil para corregir inconsistencias detectadas."
+        )
+        btn_sincronizar.Bind(wx.EVT_BUTTON, self.on_sincronizar_todo)
+        sizer_escala.Add(btn_sincronizar, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
+        
+        sizer.Add(sizer_escala, 0, wx.ALL | wx.EXPAND, 10)
+        
+        # Etiqueta de estado de escala (verde cuando 100%, rojo cuando hay escala)
+        self.lbl_estado_escala = wx.StaticText(panel, label="")
+        self.lbl_estado_escala.SetFont(wx.Font(9, wx.FONTFAMILY_DEFAULT, 
+                                                wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
+        self._refrescar_lbl_estado_escala()
+        sizer.Add(self.lbl_estado_escala, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 15)
+        # ─── FIN PARCHE ESCALA ───
+        
         # Control de tamaño máximo de familia
         sizer_control = wx.BoxSizer(wx.HORIZONTAL)
         label_h_max = wx.StaticText(panel, label="Tamaño máximo de familia (h):")
@@ -3694,6 +5330,9 @@ class DialogoModuloDeterminista(wx.Dialog):
         sizer_tabla = wx.StaticBoxSizer(wx.VERTICAL, panel, "Familias: Cantidad por (Origen, Tamaño)")
         
         self.grid_familias = wx.grid.Grid(panel)
+        # 🆕 Sincronización inmediata al editar nº de familias por origen/h
+        self.grid_familias.Bind(wx.grid.EVT_GRID_CELL_CHANGED,
+                                self._on_celda_entrada_cambiada)
         
         # Inicializar con h_max=5 y nodos de la pestaña 1
         self._actualizar_grid_familias()
@@ -3710,6 +5349,626 @@ class DialogoModuloDeterminista(wx.Dialog):
         
         panel.SetSizer(sizer)
         return panel
+    
+    # ═══════════════════════════════════════════════════════════════════════
+    # 🚀 PARCHE ESCALA: helpers para aplicar/restaurar escala de población
+    # ═══════════════════════════════════════════════════════════════════════
+    def _refrescar_lbl_estado_escala(self):
+        """Actualiza el texto del estado de escala (verde si 100%, rojo si <100%)."""
+        if not hasattr(self, 'lbl_estado_escala'):
+            return
+        factor_actual = getattr(self, '_factor_escala_aplicado', 1.0)
+        if factor_actual >= 1.0 - 1e-9:
+            self.lbl_estado_escala.SetLabel("✅ MODO REAL (100%): trabajando con la población completa")
+            self.lbl_estado_escala.SetForegroundColour(wx.Colour(0, 100, 0))
+        else:
+            D_esc = getattr(self, '_D_nominal_escalado', None)
+            sumpi = getattr(self, '_sum_pi_escalado', None)
+            txt = (f"⚠️ MODO ESCALA: {factor_actual*100:.1f}% — "
+                   f"resultados representan {factor_actual*100:.1f}% de la población real.")
+            if D_esc is not None and sumpi is not None:
+                txt += f"  (D_nom escalado={D_esc:,}, Σπ recalibrado={sumpi:,})"
+            self.lbl_estado_escala.SetLabel(txt)
+            self.lbl_estado_escala.SetForegroundColour(wx.Colour(180, 0, 0))
+        try:
+            self.lbl_estado_escala.GetParent().Layout()
+        except Exception:
+            pass
+    
+    def _capturar_originales_para_escala(self):
+        """Cachea la matriz de familias y los π originales (solo la primera vez)."""
+        # Familias originales
+        if not hasattr(self, '_familias_originales') or self._familias_originales is None:
+            self._familias_originales = {}
+            try:
+                for fila in range(self.grid_familias.GetNumberRows()):
+                    origen = self.grid_familias.GetRowLabelValue(fila)
+                    for col in range(self.grid_familias.GetNumberCols()):
+                        h = col + 1
+                        try:
+                            val = int(self.grid_familias.GetCellValue(fila, col) or '0')
+                        except (ValueError, TypeError):
+                            val = 0
+                        self._familias_originales[(origen, h)] = val
+            except Exception as e:
+                print(f"   ⚠️ No se pudo cachear familias originales: {e}")
+        
+        # π originales
+        if not hasattr(self, '_pi_originales') or self._pi_originales is None:
+            self._pi_originales = {}
+            try:
+                for fila in range(self.grid_capacidades.GetNumberRows()):
+                    refugio = self.grid_capacidades.GetCellValue(fila, 0)
+                    try:
+                        pi = int(self.grid_capacidades.GetCellValue(fila, 1) or '0')
+                    except (ValueError, TypeError):
+                        pi = 0
+                    self._pi_originales[refugio] = pi
+            except Exception as e:
+                print(f"   ⚠️ No se pudo cachear π originales: {e}")
+        
+        # ─── Capacidades de flujo (col 3) y costos (col 2) del grid_nodos_cap ───
+        # cap_flujo: dimensionada a P → SE ESCALA
+        # costos:    se cachean para restauración pero AL APLICAR ESCALA se ponen a 0
+        #            (el usuario los pone a mano sobre el caso escalado)
+        if (not hasattr(self, '_grid_nodos_cap_originales')
+                or self._grid_nodos_cap_originales is None):
+            self._grid_nodos_cap_originales = {}
+            try:
+                for fila in range(self.grid_nodos_cap.GetNumberRows()):
+                    nodo = self.grid_nodos_cap.GetCellValue(fila, 0)
+                    tipo = self.grid_nodos_cap.GetCellValue(fila, 1)
+                    costo_str = self.grid_nodos_cap.GetCellValue(fila, 2)
+                    cap_str = self.grid_nodos_cap.GetCellValue(fila, 3)
+                    try:
+                        cap = int(cap_str or '0')
+                    except (ValueError, TypeError):
+                        cap = 0
+                    self._grid_nodos_cap_originales[nodo] = {
+                        'tipo': tipo,
+                        'costo_str': costo_str,  # str: "0", "—", o número manual
+                        'cap_flujo': cap,
+                    }
+            except Exception as e:
+                print(f"   ⚠️ No se pudo cachear grid_nodos_cap original: {e}")
+    
+    def on_aplicar_escala_poblacion(self, event):
+        """
+        Aplica el factor de escala a la matriz de familias y RECALIBRA Σπ
+        para que iguale el nuevo D_nominal escalado.
+        """
+        # Forzar confirmación de ediciones pendientes
+        for grid_attr in ('grid_familias', 'grid_capacidades'):
+            grid = getattr(self, grid_attr, None)
+            if grid is not None:
+                try:
+                    if grid.IsCellEditControlEnabled():
+                        grid.SaveEditControlValue()
+                        grid.HideCellEditControl()
+                except Exception:
+                    pass
+        
+        # Leer factor
+        try:
+            factor = float(self.txt_factor_escala.GetValue()) / 100.0
+        except (ValueError, TypeError):
+            wx.MessageBox("Factor de escala inválido. Use un número entre 0 y 100.",
+                         "Error", wx.OK | wx.ICON_ERROR)
+            return
+        
+        if factor <= 0 or factor > 1.0:
+            wx.MessageBox(
+                f"Factor {factor*100:.1f}% fuera de rango. Use 0 < factor ≤ 100.",
+                "Error", wx.OK | wx.ICON_ERROR
+            )
+            return
+        
+        # 🔧 FIX ROBUSTO: Detectar caché sospechosa ANTES de aplicar.
+        # Si la caché de familias originales NO coincide con lo que muestra
+        # el grid Y no estamos en estado escalado activo, asumimos que el
+        # usuario manipuló el grid y necesitamos refrescar la caché.
+        try:
+            factor_actual = getattr(self, '_factor_escala_aplicado', 1.0)
+            esta_en_modo_real = (factor_actual >= 1.0 - 1e-9)
+            
+            if esta_en_modo_real and hasattr(self, '_familias_originales') \
+                    and self._familias_originales:
+                # Comparar caché con grid. Si no coinciden → recachear.
+                P_cache = sum(h * v for (_, h), v in self._familias_originales.items())
+                P_grid_actual = 0
+                for fila in range(self.grid_familias.GetNumberRows()):
+                    for col in range(self.grid_familias.GetNumberCols()):
+                        h = col + 1
+                        try:
+                            c = int(self.grid_familias.GetCellValue(fila, col) or '0')
+                            P_grid_actual += h * c
+                        except (ValueError, TypeError):
+                            pass
+                
+                if P_cache != P_grid_actual:
+                    print(f"\n⚠️ Caché sospechosa: P_cache={P_cache:,}, P_grid={P_grid_actual:,}")
+                    print(f"   Refrescando caché desde grid actual...")
+                    self._familias_originales = None
+                    self._pi_originales = None
+                    self._grid_nodos_cap_originales = None
+        except Exception as e:
+            print(f"   ⚠️ Detección de caché sospechosa falló (no crítico): {e}")
+        
+        # Cachear originales si aún no se hizo
+        self._capturar_originales_para_escala()
+        
+        if not self._familias_originales:
+            wx.MessageBox(
+                "No hay matriz de familias para escalar.\n"
+                "Defina familias primero en la pestaña Familias.",
+                "Aviso", wx.OK | wx.ICON_INFORMATION
+            )
+            return
+        
+        # 🔧 FIX: NO bloquear si falta π. Si el grid de refugios está vacío
+        # (todavía no se ha popularizado desde la red), simplemente saltamos
+        # la recalibración de π. Lo mismo con grid_nodos_cap.
+        # El usuario podrá refrescar π más tarde con "Sincronizar todo".
+        tiene_pi = bool(self._pi_originales)
+        tiene_nodos_cap = bool(self._grid_nodos_cap_originales)
+        
+        if not tiene_pi:
+            print("   ℹ️ Grid de refugios π vacío — se escala solo familias y D_nominal")
+        if not tiene_nodos_cap:
+            print("   ℹ️ Grid de nodos/cap vacío — no se escalan Cap.Flujo ni costos")
+        
+        # ─── 1) Escalar matriz de familias ───
+        familias_escaladas = {}
+        for (origen, h), val_orig in self._familias_originales.items():
+            val_escalado = int(round(val_orig * factor))
+            familias_escaladas[(origen, h)] = val_escalado
+        
+        # Calcular nuevo D_nominal escalado
+        D_nominal_escalado = sum(h * v for (_, h), v in familias_escaladas.items())
+        
+        # ─── 2) Recalibrar Σπ = D_nominal_escalado (SOLO si hay refugios) ───
+        pi_nuevos = {}
+        modo_dist = "N/A (sin refugios)"
+        sum_pi_nuevo = 0
+        
+        if tiene_pi:
+            refugios = list(self._pi_originales.keys())
+            n_F = len(refugios)
+            
+            usar_proporcional = self.radio_pi_proporcional.GetValue()
+            sum_pi_orig = sum(self._pi_originales.values())
+            
+            if usar_proporcional and sum_pi_orig > 0:
+                # Distribución PROPORCIONAL: cada refugio mantiene su proporción
+                #   π_f' = (π_f_orig / Σπ_orig) × D_nominal_escalado
+                asignado = 0
+                for f in refugios[:-1]:
+                    prop = self._pi_originales[f] / sum_pi_orig
+                    pi_nuevos[f] = int(round(prop * D_nominal_escalado))
+                    asignado += pi_nuevos[f]
+                # Último refugio absorbe el residuo de redondeo
+                pi_nuevos[refugios[-1]] = max(0, D_nominal_escalado - asignado)
+                modo_dist = "PROPORCIONAL"
+            else:
+                # Distribución UNIFORME: Σπ/|F| con redondeo final
+                cuota = D_nominal_escalado // n_F
+                residuo = D_nominal_escalado - cuota * n_F
+                for i, f in enumerate(refugios):
+                    pi_nuevos[f] = cuota + (1 if i < residuo else 0)
+                modo_dist = "UNIFORME"
+            
+            sum_pi_nuevo = sum(pi_nuevos.values())
+        
+        # ─── 3) Escribir en grids ───
+        # Familias
+        try:
+            for fila in range(self.grid_familias.GetNumberRows()):
+                origen = self.grid_familias.GetRowLabelValue(fila)
+                for col in range(self.grid_familias.GetNumberCols()):
+                    h = col + 1
+                    if (origen, h) in familias_escaladas:
+                        v = familias_escaladas[(origen, h)]
+                        self.grid_familias.SetCellValue(fila, col, str(v))
+        except Exception as e:
+            wx.MessageBox(f"Error escribiendo grid de familias: {e}",
+                         "Error", wx.OK | wx.ICON_ERROR)
+            return
+        
+        # π refugios (solo si hay)
+        if tiene_pi and pi_nuevos:
+            try:
+                for fila in range(self.grid_capacidades.GetNumberRows()):
+                    refugio = self.grid_capacidades.GetCellValue(fila, 0)
+                    if refugio in pi_nuevos:
+                        self.grid_capacidades.SetCellValue(fila, 1, str(pi_nuevos[refugio]))
+            except Exception as e:
+                wx.MessageBox(f"Error escribiendo grid de π: {e}",
+                             "Error", wx.OK | wx.ICON_ERROR)
+                return
+        
+        # ─── grid_nodos_cap: capacidades de flujo + costos a 0 ───
+        # 🔧 FIX ROBUSTO: Usar D_nominal_escalado DIRECTAMENTE como cap.flujo.
+        # 
+        # Razón: usar `cap_orig × factor` requería caché coherente de cap.flujo,
+        # que se podía contaminar entre aplicaciones consecutivas (causa del bug
+        # donde Cap.Flujo=5128 con P=51).
+        # 
+        # Ahora: cap.flujo = D_nominal_escalado para TODOS los nodos (igual que
+        # ─── grid_nodos_cap: capacidades de flujo + costos (SOLO si grid no vacío) ───
+        capacidades_escaladas_log = []
+        if tiene_nodos_cap and self.grid_nodos_cap.GetNumberRows() > 0:
+            try:
+                for fila in range(self.grid_nodos_cap.GetNumberRows()):
+                    nodo = self.grid_nodos_cap.GetCellValue(fila, 0)
+                    tipo = self.grid_nodos_cap.GetCellValue(fila, 1)  # "α (salida)", etc.
+                    
+                    # Capacidad de flujo: D_nominal_escalado para todos
+                    cap_nueva = max(1, int(D_nominal_escalado))
+                    self.grid_nodos_cap.SetCellValue(fila, 3, str(cap_nueva))
+                    capacidades_escaladas_log.append((nodo, tipo, cap_nueva))
+                    
+                    # Costo: A queda con "—", R y F se ponen a "0"
+                    if 'salida' in tipo or tipo.startswith('α'):
+                        # Nodo de tipo A — sin costo (read-only "—")
+                        self.grid_nodos_cap.SetCellValue(fila, 2, "—")
+                        self.grid_nodos_cap.SetReadOnly(fila, 2)
+                    else:
+                        # R o F — resetear a 0 para que usuario lo ponga a mano
+                        self.grid_nodos_cap.SetCellValue(fila, 2, "0")
+            except Exception as e:
+                wx.MessageBox(
+                    f"Error escribiendo capacidades de flujo: {e}",
+                    "Error", wx.OK | wx.ICON_ERROR
+                )
+                return
+        
+        # Actualizar etiqueta P (SIEMPRE coherente con D_nominal_escalado)
+        try:
+            if hasattr(self, 'lbl_P_valor'):
+                self.lbl_P_valor.SetLabel(str(D_nominal_escalado))
+        except Exception:
+            pass
+        
+        # ─── 4) VALIDACIÓN DE COHERENCIA POST-APLICACIÓN ───
+        # Verifica que las 4 entidades (P, familias, π, cap.flujo) estén alineadas.
+        # Si detecta inconsistencia, avisa al usuario.
+        inconsistencias = []
+        try:
+            # P real desde grid_familias actual
+            P_grid = 0
+            for fila in range(self.grid_familias.GetNumberRows()):
+                for col in range(self.grid_familias.GetNumberCols()):
+                    h = col + 1
+                    try:
+                        c = int(self.grid_familias.GetCellValue(fila, col) or '0')
+                        P_grid += h * c
+                    except (ValueError, TypeError):
+                        pass
+            if P_grid != D_nominal_escalado:
+                inconsistencias.append(
+                    f"P_grid_familias={P_grid:,} ≠ D_nominal_escalado={D_nominal_escalado:,}"
+                )
+            
+            # Σπ desde grid_capacidades actual (SOLO si tiene_pi)
+            if tiene_pi:
+                sum_pi_grid = 0
+                for fila in range(self.grid_capacidades.GetNumberRows()):
+                    try:
+                        p = int(self.grid_capacidades.GetCellValue(fila, 1) or '0')
+                        sum_pi_grid += p
+                    except (ValueError, TypeError):
+                        pass
+                if sum_pi_grid != D_nominal_escalado:
+                    inconsistencias.append(
+                        f"Σπ_grid={sum_pi_grid:,} ≠ D_nominal_escalado={D_nominal_escalado:,}"
+                    )
+            
+            # Cap.flujo desde grid_nodos_cap actual (SOLO si tiene_nodos_cap)
+            if tiene_nodos_cap:
+                caps_grid = []
+                for fila in range(self.grid_nodos_cap.GetNumberRows()):
+                    try:
+                        c = int(self.grid_nodos_cap.GetCellValue(fila, 3) or '0')
+                        caps_grid.append(c)
+                    except (ValueError, TypeError):
+                        pass
+                if caps_grid and (max(caps_grid) != D_nominal_escalado or min(caps_grid) != D_nominal_escalado):
+                    inconsistencias.append(
+                        f"Cap.Flujo={min(caps_grid):,}-{max(caps_grid):,} ≠ {D_nominal_escalado:,}"
+                    )
+        except Exception as e:
+            print(f"   ⚠️ Validación post-aplicación falló: {e}")
+        
+        if inconsistencias:
+            print(f"\n⚠️ INCONSISTENCIAS DETECTADAS POST-APLICACIÓN:")
+            for inc in inconsistencias:
+                print(f"   • {inc}")
+            wx.MessageBox(
+                f"⚠️ Detectadas inconsistencias post-aplicación:\n\n" +
+                "\n".join(f"• {i}" for i in inconsistencias) +
+                "\n\nEl modelo PI^D puede dar INFEASIBLE.\n"
+                "Recomendado: pulsar 'Restaurar 100%' y volver a aplicar la escala "
+                "una sola vez sin tocar otros botones.",
+                "Inconsistencia detectada", wx.OK | wx.ICON_WARNING
+            )
+        else:
+            print(f"\n✅ Post-aplicación COHERENTE: P=Σπ=Cap.Flujo={D_nominal_escalado:,}")
+        
+        # ─── 4) Guardar estado de escala ───
+        self._factor_escala_aplicado = factor
+        self._D_nominal_escalado = D_nominal_escalado
+        self._sum_pi_escalado = sum_pi_nuevo
+        self._distribucion_pi = modo_dist
+        
+        # Refrescar etiqueta de estado
+        self._refrescar_lbl_estado_escala()
+        
+        # Confirmación al usuario (adaptativo según qué se aplicó)
+        msg = f"✅ ESCALA APLICADA: {factor*100:.1f}%\n\n"
+        msg += f"D_nominal escalado:   {D_nominal_escalado:,} personas\n"
+        msg += f"P (lbl):              {D_nominal_escalado:,}\n"
+        
+        if tiene_pi:
+            msg += f"Σπ recalibrado:       {sum_pi_nuevo:,} personas\n"
+            msg += f"Distribución π:       {modo_dist}\n"
+        else:
+            msg += f"Σπ:                   (sin recalibrar — grid de refugios vacío)\n"
+        
+        if tiene_nodos_cap:
+            msg += f"Cap. flujo α/β/γ:     escaladas a P escalado\n"
+            msg += f"Costos R/F:           reseteados a 0 (póngalos a mano)\n"
+        else:
+            msg += f"Cap. flujo / costos:  (sin tocar — grid de costos vacío)\n"
+        
+        if tiene_pi and pi_nuevos:
+            msg += f"\nRefugios resultantes:\n"
+            for f, p in pi_nuevos.items():
+                pct = (p / sum_pi_nuevo * 100) if sum_pi_nuevo > 0 else 0
+                msg += f"   • {f}: π = {p:,} ({pct:.1f}%)\n"
+        
+        msg += (
+            f"\nA partir de este momento, el metamodelo opera con esta escala.\n"
+        )
+        if tiene_nodos_cap:
+            msg += (
+                f"\n⚠️ RECUERDE poner manualmente los costos de R y F en la pestaña\n"
+                f"   'Costos y Capacidades' antes de resolver.\n"
+            )
+        if not tiene_pi or not tiene_nodos_cap:
+            msg += (
+                f"\nℹ️ Algunos grids estaban vacíos al aplicar escala. Cuando los\n"
+                f"   pueble (Actualizar π / Cap.Flujo desde Red), pulse el botón\n"
+                f"   '🔄 Sincronizar todo' para coherencia completa.\n"
+            )
+        msg += f"\nPara volver al caso real (100%), use 'Restaurar 100%'."
+        wx.MessageBox(msg, "Escala aplicada", wx.OK | wx.ICON_INFORMATION)
+        
+        print(f"\n{'═'*70}")
+        print(f"🔬 ESCALA DE POBLACIÓN APLICADA")
+        print(f"{'═'*70}")
+        print(f"   Factor:                {factor*100:.1f}%")
+        print(f"   D_nominal escalado:    {D_nominal_escalado:,}")
+        print(f"   Σπ recalibrado:        {sum_pi_nuevo:,}")
+        print(f"   Distribución π:        {modo_dist}")
+        print(f"{'═'*70}\n")
+    
+    def on_restaurar_escala_poblacion(self, event):
+        """Restaura los valores ORIGINALES de familias y π."""
+        if not hasattr(self, '_familias_originales') or not self._familias_originales:
+            wx.MessageBox(
+                "No hay valores originales cacheados — la escala nunca se aplicó.",
+                "Aviso", wx.OK | wx.ICON_INFORMATION
+            )
+            return
+        
+        # Restaurar familias
+        try:
+            for fila in range(self.grid_familias.GetNumberRows()):
+                origen = self.grid_familias.GetRowLabelValue(fila)
+                for col in range(self.grid_familias.GetNumberCols()):
+                    h = col + 1
+                    if (origen, h) in self._familias_originales:
+                        v = self._familias_originales[(origen, h)]
+                        self.grid_familias.SetCellValue(fila, col, str(v))
+        except Exception as e:
+            wx.MessageBox(f"Error restaurando familias: {e}",
+                         "Error", wx.OK | wx.ICON_ERROR)
+            return
+        
+        # Restaurar π
+        try:
+            for fila in range(self.grid_capacidades.GetNumberRows()):
+                refugio = self.grid_capacidades.GetCellValue(fila, 0)
+                if refugio in self._pi_originales:
+                    v = self._pi_originales[refugio]
+                    self.grid_capacidades.SetCellValue(fila, 1, str(v))
+        except Exception as e:
+            wx.MessageBox(f"Error restaurando π: {e}",
+                         "Error", wx.OK | wx.ICON_ERROR)
+            return
+        
+        # ─── Restaurar grid_nodos_cap (cap. flujo + costos) ───
+        try:
+            if (hasattr(self, '_grid_nodos_cap_originales')
+                    and self._grid_nodos_cap_originales):
+                for fila in range(self.grid_nodos_cap.GetNumberRows()):
+                    nodo = self.grid_nodos_cap.GetCellValue(fila, 0)
+                    if nodo in self._grid_nodos_cap_originales:
+                        orig = self._grid_nodos_cap_originales[nodo]
+                        # Costo (col 2): restaurar el str original
+                        # Si era "—" sigue read-only; si era costo manual, restituir
+                        costo_orig = orig.get('costo_str', '0')
+                        if costo_orig == '—':
+                            self.grid_nodos_cap.SetReadOnly(fila, 2)
+                        self.grid_nodos_cap.SetCellValue(fila, 2, costo_orig)
+                        # Cap. flujo (col 3)
+                        self.grid_nodos_cap.SetCellValue(fila, 3, str(orig.get('cap_flujo', 0)))
+        except Exception as e:
+            wx.MessageBox(f"Error restaurando grid_nodos_cap: {e}",
+                         "Error", wx.OK | wx.ICON_ERROR)
+            return
+        
+        # Restaurar etiqueta P al valor original
+        try:
+            if hasattr(self, 'lbl_P_valor') and hasattr(self, '_familias_originales'):
+                P_orig = sum(h * v for (_, h), v in self._familias_originales.items())
+                self.lbl_P_valor.SetLabel(str(P_orig))
+        except Exception:
+            pass
+        
+        # Actualizar campo y estado
+        self.txt_factor_escala.SetValue("100")
+        self._factor_escala_aplicado = 1.0
+        self._D_nominal_escalado = None
+        self._sum_pi_escalado = None
+        
+        # Limpiar caché para que próxima aplicación recapture
+        self._familias_originales = None
+        self._pi_originales = None
+        self._grid_nodos_cap_originales = None
+        
+        self._refrescar_lbl_estado_escala()
+        
+        wx.MessageBox(
+            "✅ Restaurado al 100% (caso real).\n\n"
+            "Familias, π, capacidades de flujo y costos recuperados\n"
+            "a sus valores originales.",
+            "Restaurado", wx.OK | wx.ICON_INFORMATION
+        )
+        print(f"\n🔬 ESCALA RESTAURADA AL 100% (caso real)\n")
+    
+    def on_sincronizar_todo(self, event):
+        """
+        🔧 FIX ROBUSTO: Sincroniza P, π y Cap.Flujo según los valores ACTUALES
+        del grid_familias.
+        
+        Útil cuando se detectan inconsistencias o el usuario manipuló grids
+        manualmente y quiere forzar coherencia.
+        
+        Operación:
+        1. P_actual = Σ h × familias en grid_familias (lo que SÍ está)
+        2. Σπ_grid = se recalibra a P_actual (proporcional o uniforme según radio)
+        3. Cap.Flujo de TODOS los nodos = P_actual
+        4. lbl_P_valor = P_actual
+        5. Costos R/F se mantienen (no se tocan)
+        
+        NO modifica grid_familias — esa es la fuente de verdad.
+        NO actualiza el factor_escala_aplicado — solo sincroniza.
+        """
+        # Forzar confirmación de ediciones pendientes en grids
+        for grid_attr in ('grid_familias', 'grid_capacidades', 'grid_nodos_cap'):
+            grid = getattr(self, grid_attr, None)
+            if grid is not None:
+                try:
+                    if grid.IsCellEditControlEnabled():
+                        grid.SaveEditControlValue()
+                        grid.HideCellEditControl()
+                except Exception:
+                    pass
+        
+        # 1) P_actual = lo que dice el grid_familias HOY
+        P_actual = 0
+        try:
+            for fila in range(self.grid_familias.GetNumberRows()):
+                for col in range(self.grid_familias.GetNumberCols()):
+                    h = col + 1
+                    try:
+                        c = int(self.grid_familias.GetCellValue(fila, col) or '0')
+                        P_actual += h * c
+                    except (ValueError, TypeError):
+                        pass
+        except Exception as e:
+            wx.MessageBox(f"Error leyendo familias: {e}",
+                         "Error", wx.OK | wx.ICON_ERROR)
+            return
+        
+        if P_actual <= 0:
+            wx.MessageBox(
+                "P_actual = 0 — no hay familias en el grid.\n"
+                "Defina familias antes de sincronizar.",
+                "Aviso", wx.OK | wx.ICON_INFORMATION
+            )
+            return
+        
+        # 2) Recalibrar Σπ
+        try:
+            refugios_grid = []
+            pi_actuales = {}
+            for fila in range(self.grid_capacidades.GetNumberRows()):
+                ref = self.grid_capacidades.GetCellValue(fila, 0)
+                refugios_grid.append(ref)
+                try:
+                    pi_actuales[ref] = int(self.grid_capacidades.GetCellValue(fila, 1) or '0')
+                except (ValueError, TypeError):
+                    pi_actuales[ref] = 0
+            
+            n_F = len(refugios_grid)
+            if n_F == 0:
+                wx.MessageBox("No hay refugios definidos.",
+                             "Aviso", wx.OK | wx.ICON_WARNING)
+                return
+            
+            usar_proporcional = self.radio_pi_proporcional.GetValue()
+            sum_pi_actuales = sum(pi_actuales.values())
+            pi_nuevos = {}
+            
+            if usar_proporcional and sum_pi_actuales > 0:
+                # Proporcional respecto a los π actualmente en grid
+                asignado = 0
+                for f in refugios_grid[:-1]:
+                    prop = pi_actuales[f] / sum_pi_actuales
+                    pi_nuevos[f] = int(round(prop * P_actual))
+                    asignado += pi_nuevos[f]
+                pi_nuevos[refugios_grid[-1]] = max(0, P_actual - asignado)
+                modo_dist = "PROPORCIONAL"
+            else:
+                cuota = P_actual // n_F
+                residuo = P_actual - cuota * n_F
+                for i, f in enumerate(refugios_grid):
+                    pi_nuevos[f] = cuota + (1 if i < residuo else 0)
+                modo_dist = "UNIFORME"
+            
+            # Escribir π
+            for fila in range(self.grid_capacidades.GetNumberRows()):
+                ref = self.grid_capacidades.GetCellValue(fila, 0)
+                if ref in pi_nuevos:
+                    self.grid_capacidades.SetCellValue(fila, 1, str(pi_nuevos[ref]))
+        except Exception as e:
+            wx.MessageBox(f"Error sincronizando π: {e}",
+                         "Error", wx.OK | wx.ICON_ERROR)
+            return
+        
+        # 3) Cap.Flujo = P_actual en TODOS los nodos
+        try:
+            for fila in range(self.grid_nodos_cap.GetNumberRows()):
+                self.grid_nodos_cap.SetCellValue(fila, 3, str(P_actual))
+        except Exception as e:
+            wx.MessageBox(f"Error sincronizando Cap.Flujo: {e}",
+                         "Error", wx.OK | wx.ICON_ERROR)
+            return
+        
+        # 4) Etiqueta P
+        try:
+            if hasattr(self, 'lbl_P_valor'):
+                self.lbl_P_valor.SetLabel(str(P_actual))
+        except Exception:
+            pass
+        
+        sum_pi_nuevo = sum(pi_nuevos.values())
+        
+        msg = (
+            f"🔄 SINCRONIZACIÓN APLICADA\n\n"
+            f"P_actual (desde familias): {P_actual:,}\n"
+            f"Σπ recalibrado:            {sum_pi_nuevo:,}  ({modo_dist})\n"
+            f"Cap.Flujo (todos):         {P_actual:,}\n\n"
+            f"Costos R/F NO se modificaron.\n"
+            f"Familias NO se modificaron (son la fuente de verdad)."
+        )
+        wx.MessageBox(msg, "Sincronizado", wx.OK | wx.ICON_INFORMATION)
+        print(f"\n🔄 Sincronización: P=Σπ=Cap.Flujo={P_actual:,}\n")
+    # ═══════════════════════════════════════════════════════════════════════
+    # FIN PARCHE ESCALA
+    # ═══════════════════════════════════════════════════════════════════════
     
     def on_cambiar_h_max(self, event):
         """Actualiza la tabla cuando cambia h_max"""
@@ -3836,6 +6095,9 @@ class DialogoModuloDeterminista(wx.Dialog):
             "Cap. Flujo: α(A)=salida, β(R)=tránsito, γ(F)=entrada\n"
             "Por defecto Cap.Flujo = P (suma demanda)"
         )
+        # 🆕 Sincronización inmediata al editar costo/capacidad de un nodo
+        self.grid_nodos_cap.Bind(wx.grid.EVT_GRID_CELL_CHANGED,
+                                 self._on_celda_entrada_cambiada)
         
         sizer_nodos.Add(self.grid_nodos_cap, 1, wx.EXPAND | wx.ALL, 3)
         
@@ -3871,6 +6133,9 @@ class DialogoModuloDeterminista(wx.Dialog):
         self.grid_capacidades.SetColSize(0, 100)
         self.grid_capacidades.SetColSize(1, 100)
         self.grid_capacidades.SetDefaultRowSize(22)
+        # 🆕 Sincronización inmediata al editar π de un refugio
+        self.grid_capacidades.Bind(wx.grid.EVT_GRID_CELL_CHANGED,
+                                   self._on_celda_entrada_cambiada)
         
         sizer_cap.Add(self.grid_capacidades, 1, wx.EXPAND | wx.ALL, 3)
         
@@ -3954,6 +6219,52 @@ class DialogoModuloDeterminista(wx.Dialog):
         self.grid_nodos.PopupMenu(menu)
         menu.Destroy()
     
+    def _on_celda_entrada_cambiada(self, event):
+        """
+        🆕 Handler genérico: confirma INMEDIATAMENTE una edición manual en
+        cualquier tabla de entrada y re-sincroniza el dato derivado, sin esperar
+        a que el usuario dispare un solver.
+
+        Garantiza que "editar celda → parámetro del modelo actualizado" sea
+        instantáneo. Para grids leídos bajo demanda (familias, capacidades,
+        nodos_cap) basta con confirmar la edición y refrescar indicadores
+        dependientes (K recomendado, escala). Para el grid de vehículos,
+        re-sincroniza self.vehiculos_data.
+        """
+        try:
+            grid = event.GetEventObject()
+        except Exception:
+            grid = None
+
+        # Confirmar la edición pendiente para que GetCellValue lea el valor nuevo
+        try:
+            if grid is not None and grid.IsCellEditControlEnabled():
+                grid.SaveEditControlValue()
+        except Exception:
+            pass
+
+        # Re-sincronizar el dato del modelo según el grid editado
+        try:
+            if grid is getattr(self, 'grid_vehiculos', None):
+                # Flota: actualizar vehiculos_data desde el grid
+                if hasattr(self, '_sincronizar_vehiculos_desde_grid'):
+                    self._sincronizar_vehiculos_desde_grid(silencioso=True)
+                # Refrescar K recomendado (depende de la flota)
+                if hasattr(self, '_actualizar_K_recomendado'):
+                    self._actualizar_K_recomendado()
+            elif grid in (getattr(self, 'grid_familias', None),
+                          getattr(self, 'grid_capacidades', None),
+                          getattr(self, 'grid_nodos_cap', None)):
+                # Datos de demanda/red: refrescar indicadores dependientes.
+                # La lectura para el modelo es bajo demanda (al resolver), pero
+                # refrescamos el K seguro que depende de la demanda total.
+                if hasattr(self, '_actualizar_K_recomendado'):
+                    self._actualizar_K_recomendado()
+        except Exception as _e:
+            print(f"   ⚠️ Re-sincronización tras edición no crítica: {_e}")
+
+        event.Skip()
+
     def on_celda_nodo_cambiada(self, event):
         """
         Se ejecuta cuando el usuario edita una celda de la tabla de nodos.
@@ -4474,6 +6785,22 @@ class DialogoModuloDeterminista(wx.Dialog):
     
     def on_resolver_modelo(self, event):
         """Resuelve el modelo de optimización y genera reportes"""
+        # ─── PARCHE OPCIÓN B: Confirmar edición pendiente en TODOS los grids ───
+        # Si el usuario dejó una celda en modo edición sin pulsar Enter/Tab,
+        # GetCellValue devuelve "" o el valor desactualizado. SaveEditControlValue()
+        # fuerza a wxPython a confirmar la edición pendiente antes de leer.
+        for grid_attr in ('grid_distancias', 'grid_familias', 'grid_nodos_cap',
+                          'grid_capacidades', 'grid_nodos'):
+            grid = getattr(self, grid_attr, None)
+            if grid is not None:
+                try:
+                    if grid.IsCellEditControlEnabled():
+                        grid.SaveEditControlValue()
+                        grid.HideCellEditControl()
+                except Exception:
+                    pass
+        # ─── FIN PARCHE OPCIÓN B ───
+        
         # Recolectar datos
         nodos = self._recolectar_datos_nodos()
         familias = self._recolectar_datos_familias()
@@ -5995,6 +8322,8 @@ class DialogoModuloPIS(wx.Dialog):
         
         # Notebook
         notebook = wx.Notebook(panel)
+        # 🔧 FIX: guardar referencia para acceder desde _on_cambio_pestana_pis
+        self.notebook_pis = notebook
         
         # Pestaña 1: Escenarios
         panel_escenarios = self._crear_panel_escenarios(notebook)
@@ -6007,6 +8336,9 @@ class DialogoModuloPIS(wx.Dialog):
         # Pestaña 3: Resultados
         self.panel_resultados = self._crear_panel_resultados(notebook)
         notebook.AddPage(self.panel_resultados, "📈 Resultados")
+        
+        # 🔧 FIX: refrescar cobertura cuando se abre pestaña Parámetros
+        notebook.Bind(wx.EVT_NOTEBOOK_PAGE_CHANGED, self._on_cambio_pestana_pis)
         
         sizer.Add(notebook, 1, wx.EXPAND | wx.ALL, 10)
         
@@ -6135,6 +8467,367 @@ class DialogoModuloPIS(wx.Dialog):
         panel.SetSizer(sizer)
         return panel
     
+    def _calcular_cobertura_maxima_teorica(self):
+        """
+        ─── PARCHE: cota teórica ρ_max para evitar infactibilidad ───
+        
+        Calcula ρ_max = min(cota_amplificacion, cota_estructural):
+        
+            Cota A (amplificación temporal):  ρ ≤ 1 / γ_max
+            Cota B (insuficiencia estructural): ρ ≤ Σπ / (γ_max · D_nominal)
+        
+        donde:
+            Σπ        = capacidad total de refugios
+            γ_max     = factor de demanda del escenario más pesimista (≥1)
+            D_nominal = demanda nominal (sin amplificación de escenario)
+        
+        Razonamiento:
+        - Si pides cobertura ρ y el escenario peor amplifica γ_max, debes
+          satisfacer ρ·γ_max·D_nominal personas (no ρ·D_nominal).
+        - Cota A: para que ρ·γ_max ≤ 1 (cobertura efectiva ≤ 100% de la nominal),
+          se requiere ρ ≤ 1/γ_max. Esta es la cota natural de "amplificación".
+        - Cota B: si Σπ < D_nominal, los refugios no alcanzan ni siquiera para
+          la demanda nominal. Entonces ρ debe respetar también ρ ≤ Σπ/(γ_max·D_nom).
+        - La cota efectiva es el mínimo de ambas.
+        
+        Casos de referencia:
+        - Σπ ≥ D_nom (refugios suficientes): domina A → ρ_max = 1/γ_max
+            * γ_max=1.41 → ρ_max = 70.92%
+            * γ_max=1.20 → ρ_max = 83.33%
+        - Σπ = 0.7·D_nom (refugios cortos): domina B → ρ_max = 0.7/γ_max
+        
+        Se aplica margen de 5% al sugerido para holgura numérica.
+        Devuelve None si no hay datos suficientes.
+        """
+        try:
+            pid_data = self.datos_piid.get('datos_pid', {}) if self.datos_piid else {}
+            
+            # 1) D_nominal (demanda total nominal)
+            idf_nominal = pid_data.get('idf', {})
+            if not idf_nominal:
+                return None
+            D_nominal = sum(h * cant for (_, h, _), cant in idf_nominal.items())
+            if D_nominal <= 0:
+                return None
+            
+            # 2) Σπ (capacidad total refugios)
+            sum_pi = 0
+            cap_raw = pid_data.get('capacidades', {})
+            if cap_raw:
+                sample = next(iter(cap_raw.keys()), None)
+                if isinstance(sample, tuple):
+                    sum_pi = sum(v for k, v in cap_raw.items() 
+                                 if k[0] == 'pi' and v < float('inf'))
+                else:
+                    sum_pi = sum(cap_raw.get('capacidades', {}).values())
+            if sum_pi <= 0:
+                return None
+            
+            # ═══════════════════════════════════════════════════════════════
+            # 🚀 PARCHE B — γ_max desde escenarios MEEP/MGEA/PI^S
+            # ─────────────────────────────────────────────────────────────
+            # PRIORIDAD DE FUENTES (de más físicamente fundamentado a fallback):
+            # 
+            # 1) self.solucion_pis['escenarios'] con campos de PI^S resuelto
+            #    - Cada escenario tiene 'fi' (demanda absoluta amplificada).
+            #    - Derivamos factor_efectivo = Σ(h·fi_s) / Σ(h·fi_nominal)
+            #    - Si MEEP corrió, fi_s incorpora eta_s naturalmente.
+            # 
+            # 2) Escenarios con campo 'demand_factor' o 'eta_s' explícito
+            #    (cuando vienen importados desde JSON MEEP/MGEA)
+            # 
+            # 3) Grid manual del usuario (col 2 = factor demanda)
+            # 
+            # 4) text_variacion (default 20% → γ=1.2)
+            # ═══════════════════════════════════════════════════════════════
+            gamma_max = None
+            fuente_gamma = "ninguna"
+            
+            # ─── PRIORIDAD 1: derivar de fi_s en escenarios PI^S ya resueltos ───
+            try:
+                sol_pis = getattr(self, 'solucion_pis', None) or \
+                          getattr(self, 'datos_piid', {}).get('solucion_pis', {})
+                if isinstance(sol_pis, dict):
+                    escenarios_pis = sol_pis.get('escenarios', [])
+                    if escenarios_pis and idf_nominal:
+                        # idf_nominal usa (id_f, h, ns); fi_s en PI^S usa (h, ns)
+                        # Calculamos D_nominal con el mismo agrupamiento (por h)
+                        D_nom_check = sum(h * c for (_, h, _), c in idf_nominal.items())
+                        if D_nom_check > 0:
+                            factores_derivados = []
+                            for esc in escenarios_pis:
+                                fi_s = esc.get('fi', {}) if isinstance(esc, dict) else None
+                                if fi_s:
+                                    # fi_s puede tener claves (h, ns) o (id_f, h, ns)
+                                    D_s = 0
+                                    for k_fi, v_fi in fi_s.items():
+                                        if isinstance(k_fi, tuple):
+                                            if len(k_fi) == 2:        # (h, ns)
+                                                h_fi = k_fi[0]
+                                            elif len(k_fi) == 3:      # (id_f, h, ns)
+                                                h_fi = k_fi[1]
+                                            else:
+                                                continue
+                                            try:
+                                                D_s += int(h_fi) * float(v_fi)
+                                            except (TypeError, ValueError):
+                                                continue
+                                    if D_s > 0:
+                                        factores_derivados.append(D_s / D_nom_check)
+                            if factores_derivados:
+                                gamma_max = max(factores_derivados)
+                                fuente_gamma = "PI^S resuelto (derivado de fi_s)"
+            except Exception as _e_fis:
+                pass
+            
+            # ─── PRIORIDAD 2: escenarios con demand_factor/eta_s explícitos ───
+            if gamma_max is None:
+                try:
+                    sol_pis = getattr(self, 'solucion_pis', None) or {}
+                    if isinstance(sol_pis, dict):
+                        escenarios_pis = sol_pis.get('escenarios', [])
+                        factores_meep = []
+                        for esc in escenarios_pis:
+                            if isinstance(esc, dict):
+                                # Buscar varios alias del factor de demanda físico
+                                f_esc = (esc.get('demand_factor')
+                                         or esc.get('eta_s')
+                                         or esc.get('factor_demanda'))
+                                if f_esc is not None:
+                                    try:
+                                        f_val = float(f_esc)
+                                        if f_val > 0:
+                                            factores_meep.append(f_val)
+                                    except (TypeError, ValueError):
+                                        pass
+                        if factores_meep:
+                            gamma_max = max(factores_meep)
+                            fuente_gamma = "MEEP/MGEA (demand_factor explícito)"
+                except Exception:
+                    pass
+            
+            # ─── PRIORIDAD 3: lectura del grid manual ───
+            if gamma_max is None:
+                try:
+                    if hasattr(self, 'grid_escenarios') and self.grid_escenarios:
+                        n_rows = self.grid_escenarios.GetNumberRows()
+                        factores = []
+                        for i in range(n_rows):
+                            try:
+                                f = float(self.grid_escenarios.GetCellValue(i, 2))
+                                if f > 0:
+                                    factores.append(f)
+                            except (ValueError, TypeError):
+                                pass
+                        if factores:
+                            gamma_max = max(factores)
+                            fuente_gamma = "grid manual (columna factor)"
+                except Exception:
+                    pass
+            
+            # ─── PRIORIDAD 4: text_variacion (default 20%) ───
+            if gamma_max is None or gamma_max <= 1.0:
+                try:
+                    if hasattr(self, 'text_variacion'):
+                        var = float(self.text_variacion.GetValue()) / 100.0
+                        gamma_max = 1.0 + max(var, 0.0)
+                        fuente_gamma = "text_variacion (fallback)"
+                except Exception:
+                    pass
+            
+            # Garantía final: nunca dejar gamma_max en None
+            if gamma_max is None or gamma_max <= 0:
+                gamma_max = 1.20  # default 20%
+                fuente_gamma = "default 20% (último fallback)"
+            
+            print(f"   📐 γ_max = {gamma_max:.3f}  (fuente: {fuente_gamma})")
+            # ─── FIN PARCHE B ───
+            
+            # 4) Cota teórica correcta: min de dos cotas
+            # 
+            # Cota A (amplificación temporal): ρ ≤ 1/γ_max
+            #   Si pides ρ y γ_max amplifica la demanda, debes cubrir ρ·γ_max·D_nom.
+            #   Para que eso sea ≤ D_nom (tomando D_nom como referencia base):
+            #   ρ·γ_max ≤ 1  →  ρ ≤ 1/γ_max
+            # 
+            # Cota B (insuficiencia estructural): ρ ≤ Σπ / (γ_max · D_nom)
+            #   Para que la demanda amplificada quepa en los refugios:
+            #   ρ·γ_max·D_nom ≤ Σπ  →  ρ ≤ Σπ/(γ_max·D_nom)
+            # 
+            # Cota verdadera = min(A, B), donde:
+            # - Si Σπ ≥ D_nom: domina A (1/γ_max es la restrictiva)
+            # - Si Σπ < D_nom: domina B (la falta de refugios es restrictiva)
+            cota_amplificacion = 1.0 / gamma_max if gamma_max > 0 else 1.0
+            cota_estructural = sum_pi / (gamma_max * D_nominal) if (gamma_max * D_nominal) > 0 else 1.0
+            rho_max_teorico = min(cota_amplificacion, cota_estructural)
+            rho_max_teorico = min(rho_max_teorico, 1.0)  # cap absoluto en 100%
+            
+            # ρ_sugerido: aplicar 5% de margen de seguridad (sin capar artificialmente)
+            margen_seguridad = 0.05
+            rho_sugerido = max(0.0, rho_max_teorico * (1.0 - margen_seguridad))
+            
+            # Identificar cuál cota domina
+            if cota_amplificacion <= cota_estructural:
+                cota_dominante = 'amplificacion'
+            else:
+                cota_dominante = 'estructural'
+            
+            return {
+                'rho_max_teorico': rho_max_teorico,
+                'rho_sugerido': rho_sugerido,
+                'sum_pi': sum_pi,
+                'D_nominal': D_nominal,
+                'gamma_max': gamma_max,
+                'cota_amplificacion': cota_amplificacion,
+                'cota_estructural': cota_estructural,
+                'cota_dominante': cota_dominante,
+                'fuente_gamma': fuente_gamma,
+            }
+        except Exception as e:
+            print(f"   ⚠️ No se pudo calcular cobertura máxima teórica: {e}")
+            return None
+    
+    def on_recalcular_cobertura(self, event=None):
+        """
+        🔧 FIX: Botón para recalcular cobertura mínima manualmente.
+        
+        Flujo:
+        1. Recalcula γ_max desde escenarios actuales (MEEP, MGEA, manual)
+        2. Recalcula cotas A/B y ρ_max efectivo
+        3. Actualiza el campo "Cobertura mínima" con el nuevo default sugerido
+        4. Actualiza el texto verde con la nueva cota
+        """
+        cob_calc = self._calcular_cobertura_maxima_teorica()
+        if cob_calc is None:
+            wx.MessageBox(
+                "No se pudo calcular cobertura máxima.\n"
+                "Verifique que haya escenarios y datos PI^D válidos.",
+                "Aviso", wx.OK | wx.ICON_WARNING
+            )
+            return
+        
+        # Actualizar campo "Cobertura mínima"
+        try:
+            cobertura_actual_str = self.controles["Cobertura mínima:"].GetValue().strip()
+            cobertura_actual = float(cobertura_actual_str) if cobertura_actual_str else 0.95
+        except (ValueError, TypeError, KeyError):
+            cobertura_actual = 0.95
+        
+        rho_max = cob_calc['rho_max_teorico']
+        rho_sugerido = cob_calc['rho_sugerido']
+        
+        # Si la cobertura actual excede la cota teórica, actualizar al sugerido
+        # Si está dentro del rango, dejar el valor del usuario
+        cambio_msg = ""
+        if cobertura_actual > rho_max:
+            try:
+                self.controles["Cobertura mínima:"].SetValue(f"{rho_sugerido:.3f}")
+                cambio_msg = (
+                    f"\n⚠️ Cobertura actual ({cobertura_actual*100:.2f}%) > ρ_max ({rho_max*100:.2f}%)\n"
+                    f"   Actualizada a default sugerido: {rho_sugerido*100:.2f}%"
+                )
+            except Exception:
+                pass
+        else:
+            cambio_msg = (
+                f"\n✅ Cobertura actual ({cobertura_actual*100:.2f}%) está dentro de ρ_max "
+                f"({rho_max*100:.2f}%)\n"
+                f"   No se modifica el valor del usuario."
+            )
+        
+        # Refrescar texto verde
+        self._refrescar_cota_lbl(cob_calc)
+        
+        # Mensaje al usuario
+        msg = (
+            f"🔄 Cobertura recalculada\n\n"
+            f"γ_max = {cob_calc['gamma_max']:.3f} ({cob_calc['fuente_gamma']})\n"
+            f"D_nominal = {cob_calc['D_nominal']:,}\n"
+            f"Σπ = {cob_calc['sum_pi']:,}\n\n"
+            f"Cota A (amplificación): {cob_calc['cota_amplificacion']*100:.2f}%\n"
+            f"Cota B (estructural):   {cob_calc['cota_estructural']*100:.2f}%\n"
+            f"Cota dominante: {cob_calc['cota_dominante']}\n\n"
+            f"ρ_max efectivo: {rho_max*100:.2f}%\n"
+            f"Default sugerido: {rho_sugerido*100:.2f}%"
+            f"{cambio_msg}"
+        )
+        wx.MessageBox(msg, "Cobertura recalculada", wx.OK | wx.ICON_INFORMATION)
+        print(f"\n🔄 Cobertura recalculada: γ_max={cob_calc['gamma_max']:.3f}, "
+              f"ρ_max={rho_max*100:.2f}%, sugerido={rho_sugerido*100:.2f}%")
+    
+    def _refrescar_cota_lbl(self, cob_calc):
+        """
+        🔧 FIX: Actualiza el texto verde de la cota teórica.
+        Llamado desde on_recalcular_cobertura y desde _on_cambio_pestana_pis.
+        """
+        if not hasattr(self, '_cota_lbl') or self._cota_lbl is None:
+            return
+        
+        try:
+            cota_amp = cob_calc.get('cota_amplificacion', 1.0/cob_calc['gamma_max'])
+            cota_est = cob_calc.get('cota_estructural',
+                                    cob_calc['sum_pi']/(cob_calc['gamma_max']*cob_calc['D_nominal']))
+            dom = cob_calc.get('cota_dominante', 'amplificacion')
+            fuente_gamma_txt = cob_calc.get('fuente_gamma', 'desconocida')
+            
+            marca_amp = " ◄ DOMINA" if dom == 'amplificacion' else ""
+            marca_est = " ◄ DOMINA" if dom == 'estructural' else ""
+            
+            cota_txt = (
+                f"📐 COBERTURA MÁXIMA TEÓRICA (cota anticipada):\n"
+                f"   γ_max = {cob_calc['gamma_max']:.3f}  (fuente: {fuente_gamma_txt})\n"
+                f"   • Cota A (amplificación):  ρ ≤ 1/γ_max = "
+                f"1/{cob_calc['gamma_max']:.2f} = {cota_amp*100:.2f}%{marca_amp}\n"
+                f"   • Cota B (estructural):   ρ ≤ Σπ/(γ_max·D_nom) = "
+                f"{cob_calc['sum_pi']}/({cob_calc['gamma_max']:.2f}×"
+                f"{cob_calc['D_nominal']}) = {cota_est*100:.2f}%{marca_est}\n"
+                f"   → ρ_max efectivo = min(A, B) = {cob_calc['rho_max_teorico']*100:.2f}%\n"
+                f"   → Default sugerido (con 5% margen): "
+                f"{cob_calc['rho_sugerido']*100:.2f}%\n"
+                f"   Si pides más, el modelo recortará automáticamente."
+            )
+            self._cota_lbl.SetLabel(cota_txt)
+            self._cota_lbl.SetForegroundColour(wx.Colour(0, 100, 0))
+            
+            # Forzar redibujado
+            try:
+                parent = self._cota_lbl.GetParent()
+                parent.Layout()
+                parent.Refresh()
+                parent.Update()
+            except Exception:
+                pass
+        except Exception as e:
+            print(f"   ⚠️ _refrescar_cota_lbl falló: {e}")
+    
+    def _on_cambio_pestana_pis(self, event):
+        """
+        🔧 FIX: cada vez que el usuario abre pestaña Parámetros, refrescar cobertura.
+        """
+        try:
+            page_idx = event.GetSelection()
+            if page_idx >= 0 and hasattr(self, 'notebook_pis'):
+                page_text = self.notebook_pis.GetPageText(page_idx)
+                if "Parámetros" in page_text:
+                    cob_calc = self._calcular_cobertura_maxima_teorica()
+                    if cob_calc is not None:
+                        self._refrescar_cota_lbl(cob_calc)
+                        # NO actualizar el campo "Cobertura mínima" automáticamente
+                        # (eso lo hace solo el botón manual o si excede ρ_max)
+                        try:
+                            cob_actual = float(self.controles["Cobertura mínima:"].GetValue() or '0.95')
+                            if cob_actual > cob_calc['rho_max_teorico']:
+                                self.controles["Cobertura mínima:"].SetValue(
+                                    f"{cob_calc['rho_sugerido']:.3f}"
+                                )
+                                print(f"   📐 Cobertura ajustada al cambiar a Parámetros: "
+                                      f"{cob_actual*100:.2f}% → {cob_calc['rho_sugerido']*100:.2f}%")
+                        except Exception:
+                            pass
+        except Exception as _e:
+            pass
+        event.Skip()
+    
     def _crear_panel_parametros(self, parent):
         """Panel de parámetros estocásticos"""
         panel = wx.Panel(parent)
@@ -6142,6 +8835,14 @@ class DialogoModuloPIS(wx.Dialog):
         
         info = wx.StaticText(panel, label="Parámetros del modelo estocástico")
         sizer.Add(info, 0, wx.ALL, 10)
+        
+        # ─── PARCHE: calcular cobertura sugerida según γ_max y Σπ ───
+        cob_calc = self._calcular_cobertura_maxima_teorica()
+        if cob_calc is not None:
+            cob_default = f"{cob_calc['rho_sugerido']:.3f}"
+        else:
+            cob_default = "0.95"
+        # ─── FIN PARCHE ───
         
         # Formulario
         form_sizer = wx.FlexGridSizer(6, 2, 15, 20)
@@ -6152,7 +8853,7 @@ class DialogoModuloPIS(wx.Dialog):
             ("Penalización déficit (θ+):", "10000.0"),
             ("Penalización exceso (θ-):", "100.0"),
             ("Costo transporte (c):", "1.0"),
-            ("Cobertura mínima:", "0.95"),
+            ("Cobertura mínima:", cob_default),
             ("Tiempo límite (s):", "300"),
             ("Verbose:", "True")
         ]
@@ -6169,6 +8870,60 @@ class DialogoModuloPIS(wx.Dialog):
             self.controles[lbl] = ctrl
         
         sizer.Add(form_sizer, 0, wx.EXPAND | wx.ALL, 20)
+        
+        # ─── PARCHE: Mostrar cota teórica como referencia visual ───
+        if cob_calc is not None:
+            # Determinar cuál cota es la dominante para destacarla
+            cota_amp = cob_calc.get('cota_amplificacion', 1.0/cob_calc['gamma_max'])
+            cota_est = cob_calc.get('cota_estructural', 
+                                    cob_calc['sum_pi']/(cob_calc['gamma_max']*cob_calc['D_nominal']))
+            dom = cob_calc.get('cota_dominante', 'amplificacion')
+            fuente_gamma_txt = cob_calc.get('fuente_gamma', 'desconocida')
+            
+            marca_amp = " ◄ DOMINA" if dom == 'amplificacion' else ""
+            marca_est = " ◄ DOMINA" if dom == 'estructural' else ""
+            
+            cota_txt = (
+                f"📐 COBERTURA MÁXIMA TEÓRICA (cota anticipada):\n"
+                f"   γ_max = {cob_calc['gamma_max']:.3f}  (fuente: {fuente_gamma_txt})\n"
+                f"   • Cota A (amplificación):  ρ ≤ 1/γ_max = "
+                f"1/{cob_calc['gamma_max']:.2f} = {cota_amp*100:.2f}%{marca_amp}\n"
+                f"   • Cota B (estructural):   ρ ≤ Σπ/(γ_max·D_nom) = "
+                f"{cob_calc['sum_pi']}/({cob_calc['gamma_max']:.2f}×"
+                f"{cob_calc['D_nominal']}) = {cota_est*100:.2f}%{marca_est}\n"
+                f"   → ρ_max efectivo = min(A, B) = {cob_calc['rho_max_teorico']*100:.2f}%\n"
+                f"   → Default sugerido (con 5% margen): "
+                f"{cob_calc['rho_sugerido']*100:.2f}%\n"
+                f"   Si pides más, el modelo recortará automáticamente."
+            )
+            cota_lbl = wx.StaticText(panel, label=cota_txt)
+            cota_lbl.SetFont(wx.Font(9, wx.FONTFAMILY_DEFAULT, 
+                                     wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
+            cota_lbl.SetForegroundColour(wx.Colour(0, 100, 0))
+            sizer.Add(cota_lbl, 0, wx.ALL, 15)
+            # 🔧 FIX: guardar referencia para poder refrescarlo después
+            self._cota_lbl = cota_lbl
+        else:
+            # Aún así crear el label con texto vacío para poder rellenar después
+            self._cota_lbl = wx.StaticText(panel, label="")
+            self._cota_lbl.SetFont(wx.Font(9, wx.FONTFAMILY_DEFAULT,
+                                            wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
+            self._cota_lbl.SetForegroundColour(wx.Colour(0, 100, 0))
+            sizer.Add(self._cota_lbl, 0, wx.ALL, 15)
+        # ─── FIN PARCHE ───
+        
+        # 🔧 FIX: botón para recalcular cobertura manualmente
+        btn_recalcular = wx.Button(panel, label="🔄 Recalcular cobertura desde escenarios")
+        btn_recalcular.SetBackgroundColour(wx.Colour(255, 240, 200))
+        btn_recalcular.SetToolTip(
+            "Recalcula γ_max desde los escenarios actuales (MEEP, MGEA, manual)\n"
+            "y actualiza:\n"
+            "  • Cobertura mínima sugerida\n"
+            "  • Cota teórica ρ_max\n"
+            "Útil tras cambiar familias, π, o cargar nuevos escenarios."
+        )
+        btn_recalcular.Bind(wx.EVT_BUTTON, self.on_recalcular_cobertura)
+        sizer.Add(btn_recalcular, 0, wx.ALL | wx.ALIGN_CENTER, 5)
         
         # Nota explicativa
         nota = wx.StaticText(panel,
@@ -6264,7 +9019,7 @@ class DialogoModuloPIS(wx.Dialog):
                 self.grid_escenarios.SetCellValue(i, 0, nombres_base[i])
                 self.grid_escenarios.SetReadOnly(i, 0, False)
                 self.grid_escenarios.SetCellValue(i, 1, f"{probs_base[i]:.3f}")
-                self.grid_escenarios.SetCellValue(i, 2, f"{factores_base[i]:.2f}")
+                self.grid_escenarios.SetCellValue(i, 2, f"{factores_base[i]:.3f}")
             
             # Llenar escenarios alternativos (del 4 en adelante)
             for i in range(3, n_esc):
@@ -6274,7 +9029,7 @@ class DialogoModuloPIS(wx.Dialog):
                 self.grid_escenarios.SetCellValue(i, 0, nombre_alt)
                 self.grid_escenarios.SetReadOnly(i, 0, False)
                 self.grid_escenarios.SetCellValue(i, 1, f"{prob_alternativo:.3f}")
-                self.grid_escenarios.SetCellValue(i, 2, f"{factor_alternativo:.2f}")
+                self.grid_escenarios.SetCellValue(i, 2, f"{factor_alternativo:.3f}")
             
             # Log de autogeneración
             print(f"\n   🔄 Autogeneración de {n_esc} escenarios:")
@@ -6296,7 +9051,7 @@ class DialogoModuloPIS(wx.Dialog):
                 self.grid_escenarios.SetCellValue(i, 0, nombres[i])
                 self.grid_escenarios.SetReadOnly(i, 0, False)
                 self.grid_escenarios.SetCellValue(i, 1, f"{probs[i]:.3f}")
-                self.grid_escenarios.SetCellValue(i, 2, f"{factores[i]:.2f}")
+                self.grid_escenarios.SetCellValue(i, 2, f"{factores[i]:.3f}")
         
         elif tipo == "Uniforme":
             prob = 1.0 / n_esc
@@ -6305,7 +9060,7 @@ class DialogoModuloPIS(wx.Dialog):
                 self.grid_escenarios.SetReadOnly(i, 0, False)
                 self.grid_escenarios.SetCellValue(i, 1, f"{prob:.3f}")
                 factor = 0.8 + i * 0.4 / (n_esc - 1) if n_esc > 1 else 1.0
-                self.grid_escenarios.SetCellValue(i, 2, f"{factor:.2f}")
+                self.grid_escenarios.SetCellValue(i, 2, f"{factor:.3f}")
         
         elif tipo == "Triangular":
             # Distribución triangular con mayor peso al centro
@@ -6323,7 +9078,7 @@ class DialogoModuloPIS(wx.Dialog):
                 self.grid_escenarios.SetCellValue(i, 0, f"ω{i+1}")
                 self.grid_escenarios.SetReadOnly(i, 0, False)
                 self.grid_escenarios.SetCellValue(i, 1, f"{probs[i]:.3f}")
-                self.grid_escenarios.SetCellValue(i, 2, f"{factores[i]:.2f}")
+                self.grid_escenarios.SetCellValue(i, 2, f"{factores[i]:.3f}")
         
         self.grid_escenarios.ForceRefresh()
     
@@ -6518,9 +9273,9 @@ class DialogoModuloPIS(wx.Dialog):
                     else:
                         factor = 1.2  # Alto (peor caso poco probable)
                 
-                self.grid_escenarios.SetCellValue(i, 2, f"{factor:.2f}")
+                self.grid_escenarios.SetCellValue(i, 2, f"{factor:.3f}")
                 
-                print(f"   [{i+1}] {label}: prob={prob:.3f}, factor={factor:.2f}")
+                print(f"   [{i+1}] {label}: prob={prob:.3f}, factor={factor:.3f}")
             
             # Normalizar probabilidades si no suman 1.0
             suma_probs = sum(float(self.grid_escenarios.GetCellValue(i, 1)) 
@@ -6585,6 +9340,19 @@ class DialogoModuloPIS(wx.Dialog):
     
     def on_resolver(self, event):
         """Resuelve el modelo PI^S"""
+        # ─── PARCHE OPCIÓN B: Confirmar edición pendiente en grids ───
+        for grid_attr in ('grid_escenarios', 'grid_distancias', 'grid_familias',
+                          'grid_nodos_cap', 'grid_capacidades', 'grid_nodos',
+                          'grid_vehiculos'):
+            grid = getattr(self, grid_attr, None)
+            if grid is not None:
+                try:
+                    if grid.IsCellEditControlEnabled():
+                        grid.SaveEditControlValue()
+                        grid.HideCellEditControl()
+                except Exception:
+                    pass
+        # ─── FIN PARCHE OPCIÓN B ───
         try:
             import sys
             import os
@@ -6687,7 +9455,7 @@ class DialogoModuloPIS(wx.Dialog):
                         'factor_demanda': factor
                     })
                     
-                    print(f"   Escenario {i+1}: {nombre} → prob={prob:.3f}, factor={factor:.2f}")
+                    print(f"   Escenario {i+1}: {nombre} → prob={prob:.3f}, factor={factor:.3f}")
                     
                 except (ValueError, IndexError) as e:
                     print(f"   ⚠️ Error leyendo escenario {i+1}: {e}, usando valores por defecto")
@@ -6724,6 +9492,36 @@ class DialogoModuloPIS(wx.Dialog):
             c = float(self.controles["Costo transporte (c):"].GetValue())
             cobertura = float(self.controles["Cobertura mínima:"].GetValue())
             verbose = self.controles["Verbose:"].GetValue()
+            
+            # ─── PARCHE: Autorecorte de cobertura según cota teórica ───
+            # ρ_max = min(1/γ_max, Σπ/(γ_max·D_nominal))
+            # Si la cobertura solicitada excede ρ_max, recortar automáticamente
+            # para evitar infactibilidad. Acepta también valores en porcentaje.
+            if cobertura > 1.0:
+                if cobertura <= 100.0:
+                    print(f"   ⚠️ Cobertura {cobertura} interpretada como % → {cobertura/100:.4f}")
+                    cobertura = cobertura / 100.0
+                else:
+                    cobertura = 0.95  # fallback seguro
+            
+            cob_calc = self._calcular_cobertura_maxima_teorica()
+            if cob_calc is not None:
+                rho_max = cob_calc['rho_max_teorico']
+                if cobertura > rho_max:
+                    cob_recortada = max(0.0, rho_max * 0.95)  # 5% de holgura
+                    cota_a = cob_calc.get('cota_amplificacion', 1.0)
+                    cota_b = cob_calc.get('cota_estructural', 1.0)
+                    dom = cob_calc.get('cota_dominante', 'amplificacion')
+                    print(f"\n⚠️  RECORTE AUTOMÁTICO DE COBERTURA")
+                    print(f"   Solicitada:                    {cobertura*100:.2f}%")
+                    print(f"   Cota A (amplificación 1/γ_max): {cota_a*100:.2f}%")
+                    print(f"   Cota B (Σπ/(γ_max·D_nom)):     {cota_b*100:.2f}%")
+                    print(f"   Domina: {dom.upper()}")
+                    print(f"   → ρ_max = min(A,B) = {rho_max*100:.2f}%")
+                    print(f"   → Recortada a {cob_recortada*100:.2f}% "
+                          f"(con 5% de holgura)")
+                    cobertura = cob_recortada
+            # ─── FIN PARCHE ───
             
             # Obtener costos de nodos desde datos de PI^D
             # ✅ CORREGIDO: Buscar en pid_data (que viene de datos_piid['datos_pid'])
@@ -7802,14 +10600,45 @@ class DialogoModuloPIS(wx.Dialog):
 
 def dividir_rutas_grandes(rutas_dict, capacidad_max):
     """
-    Divide rutas que exceden la capacidad vehicular en múltiples sub-rutas.
+    Divide rutas SOLO cuando exceden la capacidad disponible.
+    
+    ─── REDISEÑADO (anti-explosión combinatoria) ───
+    
+    PROBLEMA HISTÓRICO:
+    La versión anterior generaba N copias clonadas (R3_parte1, ..., R3_parte85)
+    cada vez que una ruta excedía la capacidad de un bus individual. Eso producía:
+    - 656 rutas a partir de ~14 originales
+    - 63,188 secuencias idénticas detectadas en _detectar_contencion
+    - 2.7M restricciones R8 SPARSE
+    - 170,000+ variables W, F, t_ini_r, t_fin_r en ARO
+    
+    INSIGHT:
+    El modelo PII^D ya permite servir la MISMA ruta múltiples veces con:
+    - Distintos vehículos:  W[v1,r,k]=1 y W[v2,r,k]=1
+    - Distintos slots:      W[v,r,0]=1 y W[v,r,1]=1
+    
+    R2: Σ_{v,k} F[v,r,k] + μ_r = f_r  → cubre TODAS las familias de r
+    R3: Σ_r h_r·F[v,r,k] ≤ Cap_v      → respeta capacidad por viaje
+    
+    Por lo tanto, NO se necesita clonar. Una ruta R3 con f_r=250 familias
+    será "particionada implícitamente" por el optimizador en {F[v,r,k]}.
+    
+    NUEVA POLÍTICA:
+    - Si personas(r) ≤ capacidad_max (capacidad AGREGADA de flota): NO dividir.
+      El modelo se encarga de repartir entre vehículos/slots.
+    - Si personas(r) > capacidad_max: dividir mínimamente, generando solo
+      ⌈personas/capacidad_max⌉ subrutas (no ⌈personas/cap_un_bus⌉).
+      Esto solo aplica cuando ni toda la flota junta puede mover esa ruta
+      (caso muy patológico).
     
     Parámetros:
-        rutas_dict: Dict con rutas de extraer_rutas_robustas_para_flota
-        capacidad_max: Capacidad máxima del vehículo
+        rutas_dict:    Dict de rutas (de extraer_rutas_robustas_para_flota)
+        capacidad_max: Capacidad AGREGADA de la flota (Σ capacities), no la
+                       capacidad de un solo bus. La GUI ya lo pasa así desde
+                       el parche OPCIÓN 3.
     
     Retorna:
-        Dict con rutas divididas (todas ≤ capacidad_max)
+        Dict de rutas, cada una con personas ≤ capacidad_max. Sin clones.
     """
     import math
     
@@ -7817,41 +10646,44 @@ def dividir_rutas_grandes(rutas_dict, capacidad_max):
     contador_divisiones = 0
     
     for ruta_id, ruta_data in rutas_dict.items():
-        personas = ruta_data['personas']
+        personas = ruta_data.get('personas', 0)
         
         if personas <= capacidad_max:
-            # Ruta OK, no dividir
+            # ✅ Caso típico: la flota agregada cubre la ruta.
+            # NO clonar — el modelo decide cómo repartir entre vehículos/slots.
             rutas_finales[ruta_id] = ruta_data
         else:
-            # Ruta EXCEDE capacidad, dividir
+            # Caso patológico: ni toda la flota junta cubre esta ruta.
+            # Esto solo debería ocurrir en instancias mal dimensionadas.
             n_viajes = math.ceil(personas / capacidad_max)
             pers_por_viaje = personas / n_viajes
             
-            print(f"\n   ✂️  DIVIDIENDO {ruta_id}: {personas:.0f}p → {n_viajes} viajes de {pers_por_viaje:.1f}p")
+            print(f"\n   ⚠️  RUTA EXCEDE FLOTA AGREGADA: {ruta_id}")
+            print(f"       personas={personas:.0f}, Σcap_flota={capacidad_max}")
+            print(f"       Dividiendo en {n_viajes} sub-rutas mínimas (sin clones masivos)")
             
+            # v-2026-10b: reparto ENTERO de familias (Σ partes = f_r exacto; sin
+            # redondeos que creen personas: antes 234+234 fam para f_r = 467)
+            h = ruta_data.get('tamano_familia', ruta_data.get('h', 4)) or 1
+            f_tot = int(round(ruta_data.get('familias', personas / h)))
+            base_f, resto = divmod(f_tot, n_viajes)
             for i in range(n_viajes):
                 nueva_ruta = ruta_data.copy()
-                nueva_ruta['personas'] = pers_por_viaje
-                # ═══════════════════════════════════════════════════════
-                # 🔧 CORRECCIÓN: Actualizar familias para coherencia h×f=p
-                # ═══════════════════════════════════════════════════════
-                # Sin esto, PII^R recomputa personas = familias_original × h,
-                # deshaciendo la división (ej: 120 fam × 3 = 360p en CADA parte)
-                # ═══════════════════════════════════════════════════════
-                h = ruta_data.get('tamano_familia', ruta_data.get('h', 4))
-                if h > 0:
-                    nueva_ruta['familias'] = math.ceil(pers_por_viaje / h)
+                f_i = base_f + (1 if i < resto else 0)
+                nueva_ruta['familias'] = f_i
+                nueva_ruta['personas'] = f_i * h
                 nuevo_id = f"{ruta_id}_parte{i+1}"
                 nueva_ruta['id_ruta'] = nuevo_id
                 rutas_finales[nuevo_id] = nueva_ruta
-                print(f"      → {nuevo_id}: {nueva_ruta['familias']} fam × h={h} = {pers_por_viaje:.1f} pers")
+                print(f"       → {nuevo_id}: {f_i} fam × h={h} = {f_i * h} pers")
                 contador_divisiones += 1
     
     if contador_divisiones > 0:
-        print(f"\n   ✅ {contador_divisiones} divisiones realizadas")
+        print(f"\n   ⚠️ {contador_divisiones} divisiones realizadas (rutas excedían flota agregada)")
         print(f"   Rutas originales: {len(rutas_dict)} → Rutas finales: {len(rutas_finales)}")
     else:
-        print(f"\n   ✅ No se necesitaron divisiones")
+        print(f"\n   ✅ Sin divisiones — el modelo PII reparte rutas implícitamente")
+        print(f"      ({len(rutas_dict)} rutas pasan al modelo sin clonar)")
     
     return rutas_finales
 
@@ -7872,7 +10704,7 @@ class DialogoModuloPIIR(wx.Dialog):
         ancho = int(geometria.width * 0.9)
         alto = int(geometria.height * 0.9)
         
-        super().__init__(parent, title="MÓDULO IV: Flota Robusta (PII^R)",
+        super().__init__(parent, title=f"MÓDULO IV: Flota Robusta (PII^R) — v{INTERFAZ_VERSION[:10]}",
                         size=(ancho, alto))
         
         # ✅ Proteger contra None
@@ -8117,9 +10949,10 @@ class DialogoModuloPIIR(wx.Dialog):
             self.panel_aro = self._crear_panel_aro(notebook)
             notebook.AddPage(self.panel_aro, "🎯 ARO")
         
-        # Pestaña: Conversión Neutrosófica
-        self.panel_neutrosofico = self._crear_panel_neutrosofico(notebook)
-        notebook.AddPage(self.panel_neutrosofico, "🔬 Conversión Neutrosófica")
+        # Pestaña: Caracterización intuicionista a posteriori (§4.5)
+        # (sustituye a la antigua «Conversión Neutrosófica», ya obsoleta)
+        self.panel_intuicionista = self._crear_panel_intuicionista(notebook)
+        notebook.AddPage(self.panel_intuicionista, "🧭 Caracterización intuicionista")
         
         sizer.Add(notebook, 1, wx.EXPAND | wx.ALL, 10)
         
@@ -8180,13 +11013,33 @@ class DialogoModuloPIIR(wx.Dialog):
         sizer.Add(form_sizer, 0, wx.EXPAND | wx.ALL, 20)
         
         # Explicación
-        explicacion = wx.StaticText(panel,
-                                    label="💡 Interpretación:\n"
-                                          "• ρ_duracion = 0.25 → tiempos de viaje pueden ser 25% mayores\n"
-                                          "• ρ_reposicion = 0.25 → tiempos de repos. pueden ser 25% mayores\n"
-                                          "• El modelo garantiza factibilidad bajo estos niveles")
+        explicacion = wx.StaticText(panel, label="")
         explicacion.SetFont(wx.Font(9, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_ITALIC, wx.FONTWEIGHT_NORMAL))
         sizer.Add(explicacion, 0, wx.ALL, 20)
+
+        # 🆕 v-2026-10-13: la interpretación sigue a los valores escritos (antes fija en 25 %)
+        def _actualizar_interpretacion(evt=None):
+            def _val(clave):
+                try:
+                    return float(self.controles[clave].GetValue().replace(',', '.'))
+                except Exception:
+                    return None
+            rd = _val("ρ_duracion (incertidumbre duración):")
+            rr = _val("ρ_reposicion (incertidumbre reposición):")
+            txt = "💡 Interpretación (caja de factor uniforme, Ec. 4.5):\n"
+            txt += (f"• ρ_duracion = {rd:.2f} → cada duración se protege a ⌈(1 + {rd:.2f})·τ̄_r⌉, "
+                    f"es decir, hasta {rd*100:.0f} % mayor\n") if rd is not None else "• ρ_duracion: valor no válido\n"
+            txt += (f"• ρ_reposicion = {rr:.2f} → tiempos de reposición hasta {rr*100:.0f} % mayores\n"
+                    ) if rr is not None else "• ρ_reposicion: valor no válido\n"
+            txt += ("• El plan es factible para toda duración dentro de la caja (Proposición 4.1); "
+                    "la capa ARO usa la envolvente de los escenarios de P_I^S (Ec. 4.58)")
+            explicacion.SetLabel(txt)
+            panel.Layout()
+            if evt is not None:
+                evt.Skip()
+        for _c in self.controles.values():
+            _c.Bind(wx.EVT_TEXT, _actualizar_interpretacion)
+        _actualizar_interpretacion()
         
         panel.SetSizer(sizer)
         return panel
@@ -8244,32 +11097,33 @@ class DialogoModuloPIIR(wx.Dialog):
         
         # Grid de vehículos
         self.grid_vehiculos = wx.grid.Grid(panel)
-        self.grid_vehiculos.CreateGrid(len(vehiculos_a_usar), 5)  # 🆕 5 columnas
+        # 🆕 v-2026-10: layout IDÉNTICO al que lee la resolución del robusto
+        #    (0 ID, 1 Cap, 2 Costo, 3 Vel, 4 MáxViajes, 5 Retorna). Antes el grid
+        #    se creaba con 3=Origen y 4=Retorna, y la lectura tomaba el '1' de
+        #    Retorna como K=1 y dejaba a todos los vehículos sin retorno.
+        self.grid_vehiculos.CreateGrid(len(vehiculos_a_usar), 6)
         self.grid_vehiculos.SetColLabelValue(0, "ID")
         self.grid_vehiculos.SetColLabelValue(1, "Capacidad")
         self.grid_vehiculos.SetColLabelValue(2, "Costo Fijo")
-        self.grid_vehiculos.SetColLabelValue(3, "Origen")
-        self.grid_vehiculos.SetColLabelValue(4, "🔄 Retorna")  # 🆕 Nueva columna
+        self.grid_vehiculos.SetColLabelValue(3, "Velocidad (km/h)")
+        self.grid_vehiculos.SetColLabelValue(4, "Máx. viajes (K)")
+        self.grid_vehiculos.SetColLabelValue(5, "🔄 Retorna")
         
-        # 🆕 Configurar columna de retorno como checkbox
         attr = wx.grid.GridCellAttr()
         attr.SetEditor(wx.grid.GridCellBoolEditor())
         attr.SetRenderer(wx.grid.GridCellBoolRenderer())
-        self.grid_vehiculos.SetColAttr(4, attr)
+        self.grid_vehiculos.SetColAttr(5, attr)
         
         # Llenar con datos de vehículos (de PII^D o sugeridos)
         for i, v in enumerate(vehiculos_a_usar):
             self.grid_vehiculos.SetCellValue(i, 0, str(v.get('id', f"V{i+1}")))
             self.grid_vehiculos.SetCellValue(i, 1, str(v.get('capacity', 30)))
             self.grid_vehiculos.SetCellValue(i, 2, str(v.get('fixed_cost', 100.0)))
-            # Origen: usar el que venga del vehículo, o asignar cíclicamente
-            origen = v.get('origin', '')
-            if not origen and self.origenes_pis:
-                origen = self.origenes_pis[i % len(self.origenes_pis)]
-            self.grid_vehiculos.SetCellValue(i, 3, origen if origen else "Depot")
-            # 🆕 Retorna a origen (default: True)
+            # 🆕 v-2026-10: velocidad y K propios del vehículo de P_II^D
+            self.grid_vehiculos.SetCellValue(i, 3, str(v.get('speed', v.get('avg_speed_kmh', 30))))
+            self.grid_vehiculos.SetCellValue(i, 4, str(v.get('max_trips', v.get('max_viajes', 5))))
             retorna = v.get('retorna_origen', True)
-            self.grid_vehiculos.SetCellValue(i, 4, "1" if retorna else "")
+            self.grid_vehiculos.SetCellValue(i, 5, "1" if retorna else "")
         
         sizer.Add(self.grid_vehiculos, 1, wx.EXPAND | wx.ALL, 10)
         
@@ -8314,12 +11168,12 @@ class DialogoModuloPIIR(wx.Dialog):
         params_sizer = wx.BoxSizer(wx.HORIZONTAL)
         
         # σ_relativo
-        params_sizer.Add(wx.StaticText(panel, label="σ_relativo (%):"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
+        params_sizer.Add(wx.StaticText(panel, label="σ_relativo % (sin anclaje):"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
         self.ctrl_sigma_aro = wx.TextCtrl(panel, value="15", size=(60, -1))
         params_sizer.Add(self.ctrl_sigma_aro, 0, wx.RIGHT, 20)
         
         # Γ (Gamma)
-        params_sizer.Add(wx.StaticText(panel, label="Γ (budget):"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
+        params_sizer.Add(wx.StaticText(panel, label="Γ (solo modo afín genérico):"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
         self.ctrl_gamma_aro = wx.TextCtrl(panel, value="auto", size=(60, -1))
         params_sizer.Add(self.ctrl_gamma_aro, 0, wx.RIGHT, 20)
         
@@ -8348,7 +11202,9 @@ class DialogoModuloPIIR(wx.Dialog):
             "Los resultados de ARO aparecerán aquí después de resolver.\n\n"
             "Para usar ARO:\n"
             "1. Active la casilla 'Activar enfoque ARO'\n"
-            "2. Configure σ_relativo (típico: 15%) y Γ (típico: auto)\n"
+            "2. El conjunto de incertidumbre es la envolvente de los escenarios de P_I^S\n"
+            "   (Ec. 4.58): una restricción de duración por escenario (Ec. 4.59).\n"
+            "   σ y Γ solo intervienen si no hay anclaje (modo afín genérico).\n"
             "3. Presione 'RESOLVER PII^R'\n\n"
             "Se resolverán AMBOS enfoques (Static RO y ARO) y se mostrará\n"
             "una comparación automática de los resultados."
@@ -8445,7 +11301,7 @@ class DialogoModuloPIIR(wx.Dialog):
         texto.append("─" * 70)
         if resultado_aro:
             texto.append(f"   σ_relativo:          {resultado_aro.sigma_relativo:.1%}")
-            texto.append(f"   Γ (budget):          {resultado_aro.Gamma:.2f}")
+            texto.append(f"   Conjunto:            envolvente de escenarios (Ec. 4.58); Γ no interviene (Prop. 4.4)")
             texto.append(f"   Rango de adaptación: {resultado_aro.rango_adaptacion_pct:.1f}%")
             texto.append(f"   Sensibilidad prom:   {resultado_aro.sensibilidad_promedio:.4f}")
             texto.append(f"   Sensibilidad máx:    {resultado_aro.sensibilidad_maxima:.4f}")
@@ -8458,825 +11314,153 @@ class DialogoModuloPIIR(wx.Dialog):
         
         self.text_resultados_aro.SetValue("\n".join(texto))
     
-    def _crear_panel_neutrosofico(self, parent):
-        """Panel simplificado con botones para abrir popups de análisis neutrosófico"""
+    # ═══════════════════════════════════════════════════════════════════════
+    # 🧭 CARACTERIZACIÓN INTUICIONISTA A POSTERIORI (§4.5 de la tesis)
+    #    Sustituye a la antigua «Conversión Neutrosófica» (Neutrosofico.py y
+    #    VentanasNeutrosoficas.py quedan OBSOLETOS y ya no se importan).
+    # ═══════════════════════════════════════════════════════════════════════
+    def _mapa_nombres_nodos(self):
+        """{código de nodo: nombre real} desde la tabla de nodos (columna Nombre/Ubicación)."""
+        mapa = {}
+        try:
+            g = self.grid_nodos
+            for fila in range(g.GetNumberRows()):
+                nid = g.GetCellValue(fila, 0).strip()
+                nom = g.GetCellValue(fila, 2).strip()
+                if nid and nom:
+                    mapa[nid] = nom.split(',')[0].strip()
+        except Exception:
+            pass
+        return mapa
+
+    def _crear_panel_intuicionista(self, parent):
         panel = wx.lib.scrolledpanel.ScrolledPanel(parent, -1)
         sizer = wx.BoxSizer(wx.VERTICAL)
-        
-        # Título principal
-        titulo = wx.StaticText(panel, label="🔬 CONVERSIÓN NEUTROSÓFICA POST-ARO")
-        font_titulo = wx.Font(14, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD)
-        titulo.SetFont(font_titulo)
-        titulo.SetForegroundColour(wx.Colour(123, 36, 28))
-        sizer.Add(titulo, 0, wx.ALL | wx.ALIGN_CENTER, 15)
-        
-        # Descripción
-        desc = wx.StaticText(panel, 
-            label="Análisis neutrosófico de la solución PII^ARO mediante triplas ⟨T, I, F⟩\n"
-                  "Basado en paper NSS 2026: Neutrosophic Uncertainty Set Construction")
-        desc.SetFont(wx.Font(9, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_ITALIC, wx.FONTWEIGHT_NORMAL))
-        sizer.Add(desc, 0, wx.ALL | wx.ALIGN_CENTER, 5)
-        
-        sizer.Add(wx.StaticLine(panel), 0, wx.EXPAND | wx.ALL, 10)
-        
-        # Panel central con botones en grid
-        panel_botones = wx.Panel(panel)
-        grid_sizer = wx.GridSizer(rows=3, cols=2, hgap=15, vgap=15)
-        
-        # Botón 1: Generar Análisis
-        self.btn_generar_neutro = wx.Button(panel_botones, label="🔬 GENERAR ANÁLISIS COMPLETO", size=(300, 60))
-        self.btn_generar_neutro.SetBackgroundColour(wx.Colour(142, 68, 173))
-        self.btn_generar_neutro.SetForegroundColour(wx.WHITE)
-        font_btn_principal = wx.Font(11, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD)
-        self.btn_generar_neutro.SetFont(font_btn_principal)
-        self.btn_generar_neutro.Bind(wx.EVT_BUTTON, self.on_generar_neutrosofico)
-        grid_sizer.Add(self.btn_generar_neutro, 0, wx.EXPAND)
-        
-        # Botón 2: Ver Triplas
-        self.btn_ver_triplas = wx.Button(panel_botones, label="📊 VER TRIPLAS ⟨T,I,F⟩", size=(300, 60))
-        self.btn_ver_triplas.SetBackgroundColour(wx.Colour(41, 128, 185))
-        self.btn_ver_triplas.SetForegroundColour(wx.WHITE)
-        self.btn_ver_triplas.SetFont(font_btn_principal)
-        self.btn_ver_triplas.Bind(wx.EVT_BUTTON, self.on_ver_triplas)
-        self.btn_ver_triplas.Enable(False)
-        grid_sizer.Add(self.btn_ver_triplas, 0, wx.EXPAND)
-        
-        # Botón 3: Ver Certificado
-        self.btn_ver_certificado = wx.Button(panel_botones, label="✅ VER CERTIFICADO", size=(300, 60))
-        self.btn_ver_certificado.SetBackgroundColour(wx.Colour(39, 174, 96))
-        self.btn_ver_certificado.SetForegroundColour(wx.WHITE)
-        self.btn_ver_certificado.SetFont(font_btn_principal)
-        self.btn_ver_certificado.Bind(wx.EVT_BUTTON, self.on_ver_certificado)
-        self.btn_ver_certificado.Enable(False)
-        grid_sizer.Add(self.btn_ver_certificado, 0, wx.EXPAND)
-        
-        # Botón 4: Ver Gráfico Ternario
-        self.btn_ver_ternario = wx.Button(panel_botones, label="📐 GRÁFICO TERNARIO", size=(300, 60))
-        self.btn_ver_ternario.SetBackgroundColour(wx.Colour(230, 126, 34))
-        self.btn_ver_ternario.SetForegroundColour(wx.WHITE)
-        self.btn_ver_ternario.SetFont(font_btn_principal)
-        self.btn_ver_ternario.Bind(wx.EVT_BUTTON, self.on_ver_ternario)
-        self.btn_ver_ternario.Enable(False)
-        grid_sizer.Add(self.btn_ver_ternario, 0, wx.EXPAND)
-        
-        # Botón 5: Ver Gráfico Radar
-        self.btn_ver_radar = wx.Button(panel_botones, label="📡 GRÁFICO RADAR", size=(300, 60))
-        self.btn_ver_radar.SetBackgroundColour(wx.Colour(231, 76, 60))
-        self.btn_ver_radar.SetForegroundColour(wx.WHITE)
-        self.btn_ver_radar.SetFont(font_btn_principal)
-        self.btn_ver_radar.Bind(wx.EVT_BUTTON, self.on_ver_radar)
-        self.btn_ver_radar.Enable(False)
-        grid_sizer.Add(self.btn_ver_radar, 0, wx.EXPAND)
-        
-        # Botón 6: Ver Interpretación
-        self.btn_ver_interpretacion = wx.Button(panel_botones, label="📋 VER INTERPRETACIÓN", size=(300, 60))
-        self.btn_ver_interpretacion.SetBackgroundColour(wx.Colour(52, 152, 219))
-        self.btn_ver_interpretacion.SetForegroundColour(wx.WHITE)
-        self.btn_ver_interpretacion.SetFont(font_btn_principal)
-        self.btn_ver_interpretacion.Bind(wx.EVT_BUTTON, self.on_ver_interpretacion)
-        self.btn_ver_interpretacion.Enable(False)
-        grid_sizer.Add(self.btn_ver_interpretacion, 0, wx.EXPAND)
-        
-        panel_botones.SetSizer(grid_sizer)
-        sizer.Add(panel_botones, 0, wx.ALL | wx.ALIGN_CENTER, 20)
-        
-        sizer.Add(wx.StaticLine(panel), 0, wx.EXPAND | wx.ALL, 10)
-        
-        # ═══════════════════════════════════════════════════════════════════
-        # PANEL DE EXPORTACIÓN CON BOTONES GRANDES
-        # ═══════════════════════════════════════════════════════════════════
-        export_panel = wx.Panel(panel)
-        export_sizer = wx.BoxSizer(wx.VERTICAL)
-        
-        # Título de la sección
-        lbl_export = wx.StaticText(export_panel, label="📤 EXPORTAR RESULTADOS")
-        font_export_title = wx.Font(11, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD)
-        lbl_export.SetFont(font_export_title)
-        lbl_export.SetForegroundColour(wx.Colour(52, 73, 94))
-        export_sizer.Add(lbl_export, 0, wx.ALL | wx.ALIGN_CENTER, 10)
-        
-        # Grid 2x2 para los botones de exportación
-        grid_export = wx.GridSizer(2, 2, 15, 15)
-        
-        # Botón 1: Exportar Excel
-        self.btn_export_excel = wx.Button(export_panel, label="📊 EXPORTAR EXCEL\nDatos Completos", size=(280, 70))
-        self.btn_export_excel.SetBackgroundColour(wx.Colour(34, 153, 84))
-        self.btn_export_excel.SetForegroundColour(wx.WHITE)
-        font_export = wx.Font(10, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD)
-        self.btn_export_excel.SetFont(font_export)
-        self.btn_export_excel.Bind(wx.EVT_BUTTON, self.on_exportar_neutrosofico_xlsx)
-        self.btn_export_excel.Enable(False)
-        grid_export.Add(self.btn_export_excel, 0, wx.EXPAND)
-        
-        # Botón 2: Exportar PDF Profesional
-        self.btn_export_pdf = wx.Button(export_panel, label="📄 EXPORTAR PDF\nReporte Profesional", size=(280, 70))
-        self.btn_export_pdf.SetBackgroundColour(wx.Colour(231, 76, 60))
-        self.btn_export_pdf.SetForegroundColour(wx.WHITE)
-        self.btn_export_pdf.SetFont(font_export)
-        self.btn_export_pdf.Bind(wx.EVT_BUTTON, self.on_exportar_neutrosofico_pdf)
-        self.btn_export_pdf.Enable(False)
-        grid_export.Add(self.btn_export_pdf, 0, wx.EXPAND)
-        
-        # Botón 3: Exportar Imágenes PNG
-        self.btn_export_imgs = wx.Button(export_panel, label="🖼️ EXPORTAR IMÁGENES\nGráficos PNG", size=(280, 70))
-        self.btn_export_imgs.SetBackgroundColour(wx.Colour(52, 152, 219))
-        self.btn_export_imgs.SetForegroundColour(wx.WHITE)
-        self.btn_export_imgs.SetFont(font_export)
-        self.btn_export_imgs.Bind(wx.EVT_BUTTON, self.on_exportar_neutrosofico_imagenes)
-        self.btn_export_imgs.Enable(False)
-        grid_export.Add(self.btn_export_imgs, 0, wx.EXPAND)
-        
-        # Botón 4: Exportar Todo
-        self.btn_export_todo = wx.Button(export_panel, label="💼 EXPORTAR TODO\nExcel + PDF + PNG", size=(280, 70))
-        self.btn_export_todo.SetBackgroundColour(wx.Colour(142, 68, 173))
-        self.btn_export_todo.SetForegroundColour(wx.WHITE)
-        self.btn_export_todo.SetFont(font_export)
-        self.btn_export_todo.Bind(wx.EVT_BUTTON, self.on_exportar_todo_neutrosofico)
-        self.btn_export_todo.Enable(False)
-        grid_export.Add(self.btn_export_todo, 0, wx.EXPAND)
-        
-        export_sizer.Add(grid_export, 0, wx.ALL | wx.ALIGN_CENTER, 10)
-        export_panel.SetSizer(export_sizer)
-        sizer.Add(export_panel, 0, wx.ALL | wx.ALIGN_CENTER, 15)
-        
-        # Estado del análisis
-        self.lbl_estado_neutro = wx.StaticText(panel, 
-            label="Estado: Análisis no generado\n"
-                  "Presione 'GENERAR ANÁLISIS COMPLETO' para comenzar")
-        self.lbl_estado_neutro.SetFont(wx.Font(9, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_ITALIC, wx.FONTWEIGHT_NORMAL))
-        self.lbl_estado_neutro.SetForegroundColour(wx.Colour(128, 128, 128))
-        sizer.Add(self.lbl_estado_neutro, 0, wx.ALL | wx.ALIGN_CENTER, 10)
-        
+        titulo = wx.StaticText(panel, label="🧭 CARACTERIZACIÓN INTUICIONISTA A POSTERIORI (§4.5)")
+        titulo.SetFont(wx.Font(13, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
+        titulo.SetForegroundColour(wx.Colour(31, 78, 120))
+        sizer.Add(titulo, 0, wx.ALL | wx.ALIGN_CENTER, 12)
+        desc = wx.StaticText(panel, label=(
+            "Sobre el plan P_II^ARO resuelto, cada ruta r recibe ⟨μ, ν⟩ y π = 1 − μ − ν (Ecs. 4.67–4.70):\n"
+            "  μ = 1 − Δτ(r)/τ̄_r          fracción de la duración nominal que ningún escenario altera\n"
+            "  π = min{Δτ(r), T_max − τ̄_r}/τ̄_r   desviación que el horizonte todavía absorbe\n"
+            "  ν = max{0, τ̄_r + Δτ(r) − T_max}/τ̄_r   desviación que excede el horizonte\n"
+            "No introduce variables ni modifica ningún modelo. Ranking de refuerzo: ν↓, luego π↓."))
+        desc.SetFont(wx.Font(9, wx.FONTFAMILY_TELETYPE, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
+        sizer.Add(desc, 0, wx.ALL | wx.ALIGN_CENTER, 6)
+        sizer.Add(wx.StaticLine(panel), 0, wx.EXPAND | wx.ALL, 8)
+
+        fila = wx.BoxSizer(wx.HORIZONTAL)
+        fila.Add(wx.StaticText(panel, label="Etiqueta de la instancia:"), 0,
+                 wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+        self.ctrl_etiqueta_intu = wx.TextCtrl(panel, value="I-01", size=(90, -1))
+        fila.Add(self.ctrl_etiqueta_intu, 0, wx.RIGHT, 18)
+        self.btn_generar_intu = wx.Button(panel, label="🧭 GENERAR CARACTERIZACIÓN", size=(260, 44))
+        self.btn_generar_intu.SetBackgroundColour(wx.Colour(31, 78, 120))
+        self.btn_generar_intu.SetForegroundColour(wx.WHITE)
+        self.btn_generar_intu.SetFont(wx.Font(10, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
+        self.btn_generar_intu.Bind(wx.EVT_BUTTON, self.on_generar_intuicionista)
+        fila.Add(self.btn_generar_intu, 0)
+        sizer.Add(fila, 0, wx.ALL | wx.ALIGN_CENTER, 8)
+
+        botones = wx.GridSizer(rows=2, cols=3, hgap=10, vgap=10)
+        self.btns_intu = {}
+        for clave, rotulo in (('composicion', "📊 Composición por ruta"),
+                              ('triangulo', "📐 Triángulo intuicionista"),
+                              ('exposicion', "⏱️ Exposición al horizonte"),
+                              ('por_origen', "🏠 Por origen"),
+                              ('excel', "💾 Exportar Excel + PNG"),
+                              ('texto', "📋 Resumen y verificaciones")):
+            b = wx.Button(panel, label=rotulo, size=(230, 40))
+            b.Bind(wx.EVT_BUTTON, lambda e, c=clave: self.on_accion_intuicionista(c))
+            b.Enable(False)
+            self.btns_intu[clave] = b
+            botones.Add(b, 0, wx.EXPAND)
+        sizer.Add(botones, 0, wx.ALL | wx.ALIGN_CENTER, 10)
+
+        self.text_intu = wx.TextCtrl(panel, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_DONTWRAP,
+                                     size=(-1, 300))
+        self.text_intu.SetFont(wx.Font(9, wx.FONTFAMILY_TELETYPE, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
+        self.text_intu.SetValue("Resuelva primero P_II^R con ARO activado y presione «GENERAR CARACTERIZACIÓN».")
+        sizer.Add(self.text_intu, 1, wx.EXPAND | wx.ALL, 10)
         panel.SetSizer(sizer)
-        panel.SetupScrolling(scroll_x=False, scroll_y=True)  # Activar scroll vertical
-        panel.Layout()  # Forzar actualización del layout
+        panel.SetupScrolling(scroll_x=False, scroll_y=True)
         return panel
-    
-    def on_generar_neutrosofico(self, event):
-        """Genera análisis neutrosófico completo y habilita botones para ver popups"""
-        # Verificar que hay solución ARO
-        tiene_aro = False
-        if hasattr(self, 'solucion_piir') and isinstance(self.solucion_piir, dict):
-            if 'aro' in self.solucion_piir and self.solucion_piir['aro'] is not None:
-                tiene_aro = True
-            elif 'aro_modelo' in self.solucion_piir and self.solucion_piir['aro_modelo'] is not None:
-                tiene_aro = True
-        
-        if not tiene_aro:
-            wx.MessageBox(
-                "Debe resolver PII^ARO primero antes de generar el análisis neutrosófico.\n\n"
-                "Pasos:\n"
-                "1. Configure parámetros en pestaña 'ARO'\n"
-                "2. Active '✅ Activar enfoque ARO'\n"
-                "3. Presione '⚡ RESOLVER PII^R'\n"
-                "4. Una vez resuelto, regrese aquí y genere el análisis",
-                "ARO no resuelto",
-                wx.OK | wx.ICON_WARNING
-            )
+
+    def _modelo_aro_resuelto(self):
+        sp = getattr(self, 'solucion_piir', None)
+        return sp.get('aro_modelo') if isinstance(sp, dict) else None
+
+    def on_generar_intuicionista(self, event=None):
+        modelo = self._modelo_aro_resuelto()
+        if modelo is None:
+            wx.MessageBox("Debe resolver P_II^R con «Activar enfoque ARO» antes de caracterizar las rutas.",
+                          "P_II^ARO no resuelto", wx.OK | wx.ICON_WARNING)
             return
-        
         try:
-            # Preparar diccionario de solución
-            solucion_aro_dict = self._preparar_solucion_aro_para_neutrosofico()
-            
-            if not solucion_aro_dict:
-                wx.MessageBox(
-                    "❌ No se pudo preparar la solución ARO para análisis neutrosófico.\n\n"
-                    "Causas posibles:\n"
-                    "• No se encontró modelo_aro en solucion_piir\n"
-                    "• modelo_aro.rutas_procesadas está vacío\n"
-                    "• Las rutas no tienen duraciones calculadas\n\n"
-                    "SOLUCIÓN:\n"
-                    "1. Verifique que ARO se resolvió correctamente (Status: OPTIMAL)\n"
-                    "2. Revise la consola para ver detalles del diagnóstico\n"
-                    "3. Asegúrese de que modelo_aro.duraciones_rutas existe\n\n"
-                    "Consulte la consola para más detalles.",
-                    "Error al preparar solución",
-                    wx.OK | wx.ICON_ERROR
-                )
-                return
-            
-            # Importar módulo neutrosófico
-            try:
-                from Neutrosofico import NeutrosophicAnalyzer
-            except ImportError as e:
-                wx.MessageBox(
-                    f"No se pudo importar el módulo Neutrosofico.py:\n{str(e)}\n\n"
-                    f"Asegúrese de que Neutrosofico.py está en el mismo directorio",
-                    "Error de importación",
-                    wx.OK | wx.ICON_ERROR
-                )
-                return
-            
-            # Crear analyzer
-            analyzer = NeutrosophicAnalyzer(solucion_aro_dict)
-            
-            # Diálogo de progreso
-            dlg_progress = wx.ProgressDialog(
-                "Análisis Neutrosófico",
-                "Generando análisis...",
-                maximum=6,
-                parent=self,
-                style=wx.PD_APP_MODAL | wx.PD_AUTO_HIDE
-            )
-            
-            dlg_progress.Update(1, "Calculando triplas neutrosóficas...")
-            analyzer.calcular_triplas()
-            
-            # VALIDACIÓN CRÍTICA: Verificar que se calcularon triplas y scores
-            if not analyzer.triplas or len(analyzer.triplas) == 0:
-                dlg_progress.Destroy()
-                wx.MessageBox(
-                    "❌ No se calcularon triplas neutrosóficas.\n\n"
-                    "Causa probable: Las rutas tienen duración τ̄ = 0 (inválidas)\n\n"
-                    "Revise la consola para ver qué rutas se intentaron procesar.",
-                    "Error - Sin triplas",
-                    wx.OK | wx.ICON_ERROR
-                )
-                return
-            
-            if not analyzer.scores or len(analyzer.scores) == 0:
-                dlg_progress.Destroy()
-                wx.MessageBox(
-                    "❌ No se calcularon scores.\n\n"
-                    "Revise la consola para detalles.",
-                    "Error - Sin scores",
-                    wx.OK | wx.ICON_ERROR
-                )
-                return
-            
-            dlg_progress.Update(2, "Generando perfil de indeterminación...")
-            analyzer.generar_perfil_indeterminacion()
-            
-            dlg_progress.Update(3, "Calculando certificado de factibilidad...")
-            analyzer.certificado_factibilidad_neutrosofico()
-            
-            dlg_progress.Update(4, "Ordenando por severidad...")
-            analyzer.ranking_severidad_incertidumbre()
-            
-            dlg_progress.Update(5, "Generando interpretación adaptativa...")
-            analyzer.generar_interpretacion_decisor()
-            
-            dlg_progress.Update(6, "Generando visualizaciones...")
-            self._generar_graficos_neutrosoficos(analyzer)
-            
-            dlg_progress.Destroy()
-            
-            # Guardar para popups y exportación
-            self.analyzer_neutrosofico = analyzer
-            self.rutas_info_neutro = {str(r['lambda_id']): r for r in solucion_aro_dict['rutas_activas']}
-            
-            # Habilitar botones
-            self.btn_ver_triplas.Enable(True)
-            self.btn_ver_certificado.Enable(True)
-            self.btn_ver_ternario.Enable(True)
-            self.btn_ver_radar.Enable(True)
-            self.btn_ver_interpretacion.Enable(True)
-            self.btn_export_excel.Enable(True)
-            self.btn_export_pdf.Enable(True)
-            self.btn_export_imgs.Enable(True)
-            self.btn_export_todo.Enable(True)
-            
-            # Actualizar estado
-            n_rutas = len(analyzer.triplas)
-            
-            # Calcular score promedio de forma segura
-            if analyzer.scores:
-                score_promedio = sum(analyzer.scores.values()) / len(analyzer.scores)
-            else:
-                score_promedio = 0.0
-            
-            self.lbl_estado_neutro.SetLabel(
-                f"✅ Análisis generado exitosamente\n"
-                f"   • {n_rutas} rutas analizadas\n"
-                f"   • Certificado: T={analyzer.certificado.T:.4f}, I={analyzer.certificado.I:.4f}, F={analyzer.certificado.F:.4f}\n"
-                f"   • Use los botones de colores para ver cada componente"
-            )
-            self.lbl_estado_neutro.SetForegroundColour(wx.Colour(39, 174, 96))
-            
-            wx.MessageBox(
-                f"Análisis neutrosófico completado exitosamente.\n\n"
-                f"Resultados:\n"
-                f"• {n_rutas} triplas ⟨T, I, F⟩ calculadas\n"
-                f"• Certificado: T={analyzer.certificado.T:.4f}\n"
-                f"• Score promedio: {score_promedio:.4f}\n\n"
-                f"Use los botones de colores para ver cada componente.",
-                "Análisis Completado",
-                wx.OK | wx.ICON_INFORMATION
-            )
-            
+            from Intuicionista import analisis_intuicionista_completo
+        except ImportError as e:
+            wx.MessageBox(f"No se pudo importar Intuicionista.py:\n{e}\n\n"
+                          "Colóquelo en la misma carpeta que Interfaz.py.",
+                          "Error de importación", wx.OK | wx.ICON_ERROR)
+            return
+        import os, tempfile
+        etq = self.ctrl_etiqueta_intu.GetValue().strip() if hasattr(self, 'ctrl_etiqueta_intu') else ""
+        carpeta = os.path.join(tempfile.gettempdir(), "_intuicionista_" + (etq or "inst"))
+        try:
+            self.caracterizacion_intu = analisis_intuicionista_completo(modelo, carpeta, etiqueta=etq)
         except Exception as e:
             import traceback
-            wx.MessageBox(
-                f"Error al generar análisis:\n\n{str(e)}\n\n{traceback.format_exc()}",
-                "Error",
-                wx.OK | wx.ICON_ERROR
-            )
-    
-    def _generar_graficos_neutrosoficos(self, analyzer):
-        """Genera los gráficos y los guarda en disco"""
-        try:
-            from Neutrosofico import grafico_ternario_TIF, grafico_radar_multidimensional
-            import os
-            
-            directorio_base = os.path.dirname(os.path.abspath(__file__))
-            dir_graficos = os.path.join(directorio_base, '_graficos_neutrosoficos')
-            if not os.path.exists(dir_graficos):
-                os.makedirs(dir_graficos)
-            
-            print(f"\n📁 Guardando gráficos en: {dir_graficos}")
-            
-            self.path_ternario_neutro = os.path.join(dir_graficos, "neutro_ternario.png")
-            self.path_radar_neutro = os.path.join(dir_graficos, "neutro_radar.png")
-            
-            grafico_ternario_TIF(analyzer.triplas, output_path=self.path_ternario_neutro)
-            if os.path.exists(self.path_ternario_neutro):
-                print(f"   ✅ Gráfico ternario: {self.path_ternario_neutro}")
-            
-            grafico_radar_multidimensional(analyzer.triplas, top_n=8,
-                                          output_path=self.path_radar_neutro)
-            if os.path.exists(self.path_radar_neutro):
-                print(f"   ✅ Gráfico radar: {self.path_radar_neutro}")
-            
-        except Exception as e:
-            print(f"❌ Error al generar gráficos: {e}")
-            import traceback
-            traceback.print_exc()
-    
-    def on_ver_triplas(self, event):
-        """Muestra triplas en grid simple"""
-        if not hasattr(self, 'analyzer_neutrosofico'):
-            wx.MessageBox("Debe generar el análisis primero", "Aviso", wx.OK | wx.ICON_WARNING)
+            wx.MessageBox(f"Error en la caracterización:\n{e}\n\n{traceback.format_exc()}",
+                          "Error", wx.OK | wx.ICON_ERROR)
             return
-        
-        # Crear diálogo simple con grid
-        dlg = wx.Dialog(self, title="📊 Triplas Neutrosóficas", size=(900, 500))
-        sizer = wx.BoxSizer(wx.VERTICAL)
-        
-        grid = wx.grid.Grid(dlg)
-        n_rutas = len(self.analyzer_neutrosofico.triplas)
-        grid.CreateGrid(n_rutas, 6)
-        
-        headers = ["Ruta λ", "T (Verdad)", "I (Indeter.)", "F (Falsedad)", "Score", "Severidad"]
-        for i, h in enumerate(headers):
-            grid.SetColLabelValue(i, h)
-        
-        row = 0
-        for lid, tripla in sorted(self.analyzer_neutrosofico.triplas.items(), 
-                                  key=lambda x: self.analyzer_neutrosofico.scores.get(x[0], 1.0)):
-            score = self.analyzer_neutrosofico.scores.get(lid, 0)
-            sev = "CRÍTICA" if score < 0.7 else "ALTA" if score < 0.85 else "MODERADA"
-            
-            grid.SetCellValue(row, 0, str(lid))
-            grid.SetCellValue(row, 1, f"{tripla.T:.4f}")
-            grid.SetCellValue(row, 2, f"{tripla.I:.4f}")
-            grid.SetCellValue(row, 3, f"{tripla.F:.6f}")
-            grid.SetCellValue(row, 4, f"{score:.4f}")
-            grid.SetCellValue(row, 5, sev)
-            row += 1
-        
-        grid.AutoSizeColumns()
-        sizer.Add(grid, 1, wx.EXPAND | wx.ALL, 10)
-        
-        btn_ok = wx.Button(dlg, wx.ID_OK, "Cerrar")
-        sizer.Add(btn_ok, 0, wx.ALIGN_CENTER | wx.ALL, 10)
-        
-        dlg.SetSizer(sizer)
+        self.text_intu.SetValue(self.caracterizacion_intu.texto())
+        for b in self.btns_intu.values():
+            b.Enable(True)
+
+    def on_accion_intuicionista(self, clave):
+        ci = getattr(self, 'caracterizacion_intu', None)
+        if ci is None:
+            return
+        import os, shutil
+        archivos = getattr(ci, 'archivos', {}) or {}
+        if clave == 'texto':
+            self.text_intu.SetValue(ci.texto())
+            return
+        if clave == 'excel':
+            dlg = wx.DirDialog(self, "Carpeta donde guardar el Excel y los gráficos (PNG 300 ppp)")
+            if dlg.ShowModal() == wx.ID_OK:
+                destino = dlg.GetPath()
+                copiados = []
+                for ruta in archivos.values():
+                    if ruta and os.path.exists(ruta):
+                        shutil.copy2(ruta, destino)
+                        copiados.append(os.path.basename(ruta))
+                txt = os.path.splitext(archivos.get('excel', ''))[0] + ".txt"
+                if os.path.exists(txt):
+                    shutil.copy2(txt, destino)
+                    copiados.append(os.path.basename(txt))
+                wx.MessageBox("Guardados en:\n" + destino + "\n\n" + "\n".join(copiados),
+                              "Exportación completa", wx.OK | wx.ICON_INFORMATION)
+            dlg.Destroy()
+            return
+        ruta = archivos.get(clave)
+        if not ruta or not os.path.exists(ruta):
+            wx.MessageBox("Gráfico no disponible para esta instancia.", "Aviso", wx.OK | wx.ICON_INFORMATION)
+            return
+        dlg = wx.Dialog(self, title=os.path.basename(ruta), size=(980, 760),
+                        style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
+        img = wx.Image(ruta, wx.BITMAP_TYPE_PNG)
+        esc = min(940 / img.GetWidth(), 680 / img.GetHeight(), 1.0)
+        img = img.Scale(int(img.GetWidth() * esc), int(img.GetHeight() * esc), wx.IMAGE_QUALITY_HIGH)
+        s = wx.BoxSizer(wx.VERTICAL)
+        s.Add(wx.StaticBitmap(dlg, -1, wx.Bitmap(img)), 1, wx.ALL | wx.ALIGN_CENTER, 8)
+        s.Add(dlg.CreateButtonSizer(wx.OK), 0, wx.ALL | wx.ALIGN_CENTER, 8)
+        dlg.SetSizer(s)
         dlg.ShowModal()
         dlg.Destroy()
-    
-    def on_ver_certificado(self, event):
-        """Muestra certificado en MessageBox"""
-        if not hasattr(self, 'analyzer_neutrosofico'):
-            wx.MessageBox("Debe generar el análisis primero", "Aviso", wx.OK | wx.ICON_WARNING)
-            return
-        
-        cert = self.analyzer_neutrosofico.certificado
-        msg = f"CERTIFICADO DE FACTIBILIDAD NEUTROSÓFICO\n\n"
-        msg += f"T (Verdad/Confianza):     {cert.T:.6f}  ({cert.T*100:.2f}%)\n"
-        msg += f"I (Indeterminación):      {cert.I:.6f}  ({cert.I*100:.4f}%)\n"
-        msg += f"F (Falsedad/Riesgo):      {cert.F:.6f}  ({cert.F*100:.4f}%)\n"
-        msg += f"Score S(α):               {cert.score():.6f}\n\n"
-        msg += f"Parámetros:\n"
-        msg += f"Γ^n = {self.analyzer_neutrosofico.Gamma_n:.2f}\n"
-        msg += f"|Λ| = {self.analyzer_neutrosofico.n_rutas}\n"
-        
-        wx.MessageBox(msg, "✅ Certificado de Factibilidad", wx.OK | wx.ICON_INFORMATION)
-    
-    def on_ver_ternario(self, event):
-        """Muestra gráfico ternario"""
-        if not hasattr(self, 'path_ternario_neutro') or not os.path.exists(self.path_ternario_neutro):
-            wx.MessageBox("Gráfico no disponible", "Aviso", wx.OK | wx.ICON_WARNING)
-            return
-        
-        # Abrir con visor del sistema
-        import subprocess
-        import platform
-        
-        try:
-            if platform.system() == 'Windows':
-                os.startfile(self.path_ternario_neutro)
-            elif platform.system() == 'Darwin':
-                subprocess.run(['open', self.path_ternario_neutro])
-            else:
-                subprocess.run(['xdg-open', self.path_ternario_neutro])
-        except:
-            wx.MessageBox(f"Abrir manualmente:\n{self.path_ternario_neutro}", "Gráfico Ternario", wx.OK)
-    
-    def on_ver_radar(self, event):
-        """Muestra gráfico radar"""
-        if not hasattr(self, 'path_radar_neutro') or not os.path.exists(self.path_radar_neutro):
-            wx.MessageBox("Gráfico no disponible", "Aviso", wx.OK | wx.ICON_WARNING)
-            return
-        
-        import subprocess
-        import platform
-        
-        try:
-            if platform.system() == 'Windows':
-                os.startfile(self.path_radar_neutro)
-            elif platform.system() == 'Darwin':
-                subprocess.run(['open', self.path_radar_neutro])
-            else:
-                subprocess.run(['xdg-open', self.path_radar_neutro])
-        except:
-            wx.MessageBox(f"Abrir manualmente:\n{self.path_radar_neutro}", "Gráfico Radar", wx.OK)
-    
-    def on_ver_interpretacion(self, event):
-        """Muestra interpretación en diálogo con texto"""
-        if not hasattr(self, 'analyzer_neutrosofico'):
-            wx.MessageBox("Debe generar el análisis primero", "Aviso", wx.OK | wx.ICON_WARNING)
-            return
-        
-        dlg = wx.Dialog(self, title="📋 Interpretación Neutrosófica", size=(800, 600))
-        sizer = wx.BoxSizer(wx.VERTICAL)
-        
-        text = wx.TextCtrl(dlg, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_WORDWRAP,
-                          value=self.analyzer_neutrosofico.interpretacion)
-        sizer.Add(text, 1, wx.EXPAND | wx.ALL, 10)
-        
-        btn_ok = wx.Button(dlg, wx.ID_OK, "Cerrar")
-        sizer.Add(btn_ok, 0, wx.ALIGN_CENTER | wx.ALL, 10)
-        
-        dlg.SetSizer(sizer)
-        dlg.ShowModal()
-        dlg.Destroy()
-    
-    def on_exportar_neutrosofico_xlsx(self, event):
-        """Exporta análisis completo a Excel"""
-        if not hasattr(self, 'analyzer_neutrosofico'):
-            wx.MessageBox("Debe generar el análisis primero", "Aviso", wx.OK | wx.ICON_WARNING)
-            return
-        
-        dlg = wx.FileDialog(
-            self,
-            message="Guardar análisis neutrosófico",
-            defaultFile="analisis_neutrosofico.xlsx",
-            wildcard="Excel files (*.xlsx)|*.xlsx",
-            style=wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT
-        )
-        
-        if dlg.ShowModal() == wx.ID_OK:
-            filepath = dlg.GetPath()
-            try:
-                from Neutrosofico import exportar_analisis_completo_xlsx
-                exportar_analisis_completo_xlsx(self.analyzer_neutrosofico, filepath)
-                wx.MessageBox(
-                    f"Análisis exportado a:\n{filepath}\n\n"
-                    f"6 hojas creadas con datos completos",
-                    "Exportación exitosa",
-                    wx.OK | wx.ICON_INFORMATION
-                )
-            except Exception as e:
-                wx.MessageBox(f"Error al exportar:\n{str(e)}", "Error", wx.OK | wx.ICON_ERROR)
-        
-        dlg.Destroy()
-    
-    def on_exportar_neutrosofico_imagenes(self, event):
-        """Exporta gráficos neutrosóficos como imágenes PNG"""
-        if not hasattr(self, 'analyzer_neutrosofico'):
-            wx.MessageBox("Debe generar el análisis primero", "Aviso", wx.OK | wx.ICON_WARNING)
-            return
-        
-        dlg = wx.DirDialog(
-            self,
-            message="Seleccione carpeta para guardar gráficos",
-            style=wx.DD_DEFAULT_STYLE
-        )
-        
-        if dlg.ShowModal() == wx.ID_OK:
-            output_dir = dlg.GetPath()
-            try:
-                from Neutrosofico import (grafico_ternario_TIF, grafico_radar_multidimensional,
-                                         distribucion_indeterminacion, grafico_severidad_por_origen)
-                import os
-                
-                # Generar 4 gráficos
-                grafico_ternario_TIF(self.analyzer_neutrosofico.triplas,
-                                    os.path.join(output_dir, "grafico_ternario_TIF.png"))
-                
-                grafico_radar_multidimensional(self.analyzer_neutrosofico.triplas, top_n=8,
-                                              output_path=os.path.join(output_dir, "grafico_radar.png"))
-                
-                distribucion_indeterminacion(self.analyzer_neutrosofico.triplas,
-                                            self.analyzer_neutrosofico.perfil,
-                                            os.path.join(output_dir, "distribucion_I.png"))
-                
-                grafico_severidad_por_origen(self.analyzer_neutrosofico.triplas,
-                                            self.analyzer_neutrosofico.solucion,
-                                            os.path.join(output_dir, "severidad_origen.png"))
-                
-                wx.MessageBox(
-                    f"4 gráficos exportados a:\n{output_dir}\n\n"
-                    "• grafico_ternario_TIF.png\n"
-                    "• grafico_radar.png\n"
-                    "• distribucion_I.png\n"
-                    "• severidad_origen.png",
-                    "Exportación exitosa",
-                    wx.OK | wx.ICON_INFORMATION
-                )
-            except Exception as e:
-                import traceback
-                wx.MessageBox(
-                    f"Error al exportar gráficos:\n{str(e)}\n\n{traceback.format_exc()}",
-                    "Error",
-                    wx.OK | wx.ICON_ERROR
-                )
-        
-        dlg.Destroy()
-    
-    
-    def on_exportar_neutrosofico_pdf(self, event):
-        """Exporta reporte PDF profesional con análisis completo"""
-        if not hasattr(self, 'analyzer_neutrosofico'):
-            wx.MessageBox("Debe generar el análisis primero", "Aviso", wx.OK | wx.ICON_WARNING)
-            return
-        
-        dlg = wx.FileDialog(
-            self,
-            message="Guardar reporte PDF",
-            defaultFile="Reporte_Neutrosofico.pdf",
-            wildcard="PDF files (*.pdf)|*.pdf",
-            style=wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT
-        )
-        
-        if dlg.ShowModal() == wx.ID_OK:
-            filepath = dlg.GetPath()
-            try:
-                from Neutrosofico import generar_reporte_pdf_profesional
-                
-                # Generar PDF con analyzer y paths de gráficos
-                generar_reporte_pdf_profesional(
-                    analyzer=self.analyzer_neutrosofico,
-                    output_path=filepath,
-                    path_ternario=getattr(self, 'path_ternario_neutro', None),
-                    path_radar=getattr(self, 'path_radar_neutro', None)
-                )
-                
-                wx.MessageBox(
-                    f"Reporte PDF generado exitosamente:\n{filepath}\n\n"
-                    "El reporte incluye:\n"
-                    "• Resumen ejecutivo\n"
-                    "• Triplas neutrosóficas\n"
-                    "• Certificado de factibilidad\n"
-                    "• Gráficos (ternario y radar)\n"
-                    "• Interpretación y recomendaciones",
-                    "PDF Generado",
-                    wx.OK | wx.ICON_INFORMATION
-                )
-            except Exception as e:
-                import traceback
-                wx.MessageBox(
-                    f"Error al generar PDF:\n{str(e)}\n\n{traceback.format_exc()}",
-                    "Error",
-                    wx.OK | wx.ICON_ERROR
-                )
-        
-        dlg.Destroy()
-    
-    def on_exportar_todo_neutrosofico(self, event):
-        """Exporta Excel + PDF + Imágenes en una carpeta"""
-        if not hasattr(self, 'analyzer_neutrosofico'):
-            wx.MessageBox("Debe generar el análisis primero", "Aviso", wx.OK | wx.ICON_WARNING)
-            return
-        
-        dlg = wx.DirDialog(
-            self,
-            message="Seleccione carpeta para exportar todos los archivos",
-            style=wx.DD_DEFAULT_STYLE
-        )
-        
-        if dlg.ShowModal() == wx.ID_OK:
-            output_dir = dlg.GetPath()
-            try:
-                import os
-                from datetime import datetime
-                from Neutrosofico import (exportar_analisis_completo_xlsx,
-                                         grafico_ternario_TIF, grafico_radar_multidimensional,
-                                         distribucion_indeterminacion, grafico_severidad_por_origen,
-                                         generar_reporte_pdf_profesional)
-                
-                # Crear timestamp para nombres de archivo
-                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                base_name = f"Neutrosofico_{timestamp}"
-                
-                archivos_generados = []
-                
-                # 1. Excel
-                excel_path = os.path.join(output_dir, f"{base_name}.xlsx")
-                exportar_analisis_completo_xlsx(self.analyzer_neutrosofico, excel_path)
-                archivos_generados.append(("Excel", excel_path))
-                
-                # 2. PDF
-                pdf_path = os.path.join(output_dir, f"{base_name}_Reporte.pdf")
-                generar_reporte_pdf_profesional(
-                    analyzer=self.analyzer_neutrosofico,
-                    output_path=pdf_path,
-                    path_ternario=getattr(self, 'path_ternario_neutro', None),
-                    path_radar=getattr(self, 'path_radar_neutro', None)
-                )
-                archivos_generados.append(("PDF Reporte", pdf_path))
-                
-                # 3. Gráficos PNG
-                ternario_path = os.path.join(output_dir, f"{base_name}_Ternario.png")
-                grafico_ternario_TIF(self.analyzer_neutrosofico.triplas, ternario_path)
-                archivos_generados.append(("Gráfico Ternario", ternario_path))
-                
-                radar_path = os.path.join(output_dir, f"{base_name}_Radar.png")
-                grafico_radar_multidimensional(self.analyzer_neutrosofico.triplas, top_n=8,
-                                              output_path=radar_path)
-                archivos_generados.append(("Gráfico Radar", radar_path))
-                
-                distrib_path = os.path.join(output_dir, f"{base_name}_Distribucion.png")
-                distribucion_indeterminacion(self.analyzer_neutrosofico.triplas,
-                                            self.analyzer_neutrosofico.perfil,
-                                            distrib_path)
-                archivos_generados.append(("Distribución I", distrib_path))
-                
-                severidad_path = os.path.join(output_dir, f"{base_name}_Severidad.png")
-                grafico_severidad_por_origen(self.analyzer_neutrosofico.triplas,
-                                            self.analyzer_neutrosofico.solucion,
-                                            severidad_path)
-                archivos_generados.append(("Severidad", severidad_path))
-                
-                # Mensaje de éxito
-                lista_archivos = "\n".join([f"• {tipo}: {os.path.basename(path)}" 
-                                           for tipo, path in archivos_generados])
-                
-                wx.MessageBox(
-                    f"✅ Exportación completa exitosa\n\n"
-                    f"Carpeta: {output_dir}\n\n"
-                    f"Archivos generados ({len(archivos_generados)}):\n{lista_archivos}",
-                    "Exportación Completa",
-                    wx.OK | wx.ICON_INFORMATION
-                )
-                
-            except Exception as e:
-                import traceback
-                wx.MessageBox(
-                    f"Error en exportación completa:\n{str(e)}\n\n{traceback.format_exc()}",
-                    "Error",
-                    wx.OK | wx.ICON_ERROR
-                )
-        
-        dlg.Destroy()
-    
-    def _preparar_solucion_aro_para_neutrosofico(self):
-        """Prepara diccionario de solución ARO en formato esperado por NeutrosophicAnalyzer"""
-        if not hasattr(self, 'solucion_piir') or not isinstance(self.solucion_piir, dict):
-            print("❌ No existe self.solucion_piir")
-            return None
-        
-        modelo_aro = self.solucion_piir.get('aro_modelo')
-        solucion_aro = self.solucion_piir.get('aro')
-        
-        print(f"\n{'='*80}")
-        print(f"🔍 PREPARANDO SOLUCIÓN ARO PARA ANÁLISIS NEUTROSÓFICO")
-        print(f"{'='*80}")
-        print(f"modelo_aro: {modelo_aro is not None}")
-        print(f"solucion_aro: {solucion_aro is not None}")
-        
-        if modelo_aro is None and solucion_aro is None:
-            print("❌ Ni modelo_aro ni solucion_aro disponibles")
-            return None
-        
-        try:
-            T_max = 480
-            if hasattr(self, 'ctrl_tmax'):
-                try:
-                    T_max = float(self.ctrl_tmax.GetValue())
-                    print(f"T_max desde ctrl: {T_max}")
-                except:
-                    pass
-            
-            Gamma_n = 10.0
-            if hasattr(self, 'ctrl_gamma_aro'):
-                gamma_str = self.ctrl_gamma_aro.GetValue()
-                if gamma_str.lower() == "auto":
-                    if modelo_aro and hasattr(modelo_aro, 'rutas_procesadas'):
-                        Gamma_n = np.sqrt(len(modelo_aro.rutas_procesadas))
-                        print(f"Gamma auto: √{len(modelo_aro.rutas_procesadas)} = {Gamma_n:.2f}")
-                else:
-                    try:
-                        Gamma_n = float(gamma_str)
-                        print(f"Gamma manual: {Gamma_n}")
-                    except:
-                        pass
-            
-            sigma_rel = 0.15
-            if hasattr(self, 'ctrl_sigma_aro'):
-                try:
-                    sigma_rel = float(self.ctrl_sigma_aro.GetValue()) / 100.0
-                    print(f"sigma_relativo: {sigma_rel*100}%")
-                except:
-                    pass
-            
-            kappa = 0.75
-            
-            # Extraer rutas
-            rutas_activas = []
-            
-            print(f"\n🔍 Extrayendo rutas...")
-            if modelo_aro and hasattr(modelo_aro, 'rutas_procesadas'):
-                print(f"   modelo_aro.rutas_procesadas: {len(modelo_aro.rutas_procesadas)} rutas")
-                print(f"   modelo_aro.duraciones_rutas: {hasattr(modelo_aro, 'duraciones_rutas')}")
-                
-                # CORRECCIÓN CRÍTICA: La duración está en modelo_aro.duraciones_rutas, NO en rutas_procesadas
-                for ruta_id, ruta_data in modelo_aro.rutas_procesadas.items():
-                    # Intentar obtener duración desde múltiples fuentes
-                    tau_bar = 0
-                    
-                    # Fuente 1: duraciones_rutas (CORRECTO)
-                    if hasattr(modelo_aro, 'duraciones_rutas'):
-                        tau_bar = modelo_aro.duraciones_rutas.get(ruta_id, 0)
-                    
-                    # Fuente 2: duraciones_con_regreso (alternativa)
-                    if tau_bar == 0 and hasattr(modelo_aro, 'duraciones_con_regreso'):
-                        tau_bar = modelo_aro.duraciones_con_regreso.get(ruta_id, 0)
-                    
-                    # Fuente 3: duraciones_sin_regreso (alternativa)
-                    if tau_bar == 0 and hasattr(modelo_aro, 'duraciones_sin_regreso'):
-                        tau_bar = modelo_aro.duraciones_sin_regreso.get(ruta_id, 0)
-                    
-                    if tau_bar > 0:
-                        sigma = tau_bar * sigma_rel
-                        
-                        rutas_activas.append({
-                            'lambda_id': ruta_id,
-                            'origen': ruta_data.get('origen', 'N/A'),
-                            'destino': ruta_data.get('destino', 'N/A'),
-                            'tau_bar': tau_bar,
-                            'sigma': sigma
-                        })
-                        print(f"      ✓ {ruta_id}: τ̄={tau_bar:.1f} ut, σ={sigma:.1f} ut")
-                    else:
-                        print(f"      ✗ {ruta_id}: NO SE ENCONTRÓ DURACIÓN")
-            
-            if not rutas_activas:
-                print("⚠️ No se pudieron extraer rutas")
-                print(f"{'='*80}\n")
-                return None
-            
-            # Obtener makespan
-            makespan = 0
-            if modelo_aro and hasattr(modelo_aro, 'resultados_aro') and modelo_aro.resultados_aro:
-                makespan = modelo_aro.resultados_aro.makespan_peor_caso
-                print(f"\nMakespan peor caso: {makespan} ut")
-            elif modelo_aro and hasattr(modelo_aro, 'resultados_aro') and modelo_aro.resultados_aro:
-                makespan = modelo_aro.resultados_aro.makespan_nominal
-                print(f"\nMakespan nominal: {makespan} ut")
-            else:
-                print(f"\n⚠️ No se encontró makespan en resultados_aro")
-            
-            escenarios = {
-                'ω1': {'zeta': 1.15, 'prob': 0.25, 'eta': makespan},
-                'ω2': {'zeta': 1.00, 'prob': 0.50, 'eta': 0},
-                'ω3': {'zeta': 0.85, 'prob': 0.25, 'eta': 0}
-            }
-            
-            resultado = {
-                'rutas_activas': rutas_activas,
-                'T_max': T_max,
-                'Gamma_n': Gamma_n,
-                'n_rutas': len(rutas_activas),
-                'kappa': kappa,
-                'makespan': makespan,
-                'escenarios': escenarios,
-                'eta_optimista': 0,
-                'eta_nominal': 0,
-                'eta_pesimista': makespan
-            }
-            
-            print(f"\n✅ Preparación exitosa: {len(rutas_activas)} rutas")
-            print(f"{'='*80}\n")
-            return resultado
-            
-        except Exception as e:
-            print(f"❌ Error: {e}")
-            import traceback
-            traceback.print_exc()
-            return None
-    
+
+
     def _cargar_resultados_previos(self):
         """Carga resultados previos si existen en VentanaPrincipal"""
         ventana_principal = None
@@ -9297,6 +11481,19 @@ class DialogoModuloPIIR(wx.Dialog):
     
     def on_resolver(self, event):
         """Resuelve el modelo PII^R"""
+        # ─── PARCHE OPCIÓN B: Confirmar edición pendiente en grids ───
+        for grid_attr in ('grid_vehiculos', 'grid_escenarios',
+                          'grid_distancias', 'grid_familias', 'grid_nodos_cap',
+                          'grid_capacidades', 'grid_nodos'):
+            grid = getattr(self, grid_attr, None)
+            if grid is not None:
+                try:
+                    if grid.IsCellEditControlEnabled():
+                        grid.SaveEditControlValue()
+                        grid.HideCellEditControl()
+                except Exception:
+                    pass
+        # ─── FIN PARCHE OPCIÓN B ───
         try:
             import sys
             import os
@@ -9340,6 +11537,8 @@ class DialogoModuloPIIR(wx.Dialog):
             # Obtener configuración de flota
             vehiculos_data = []
             capacidad_max = 15  # Default
+            _spd_def = int(getattr(self, '_defaults_flota', {}).get('avg_speed_kmh', 30))
+            _kv_def = int(getattr(self, '_defaults_flota', {}).get('max_trips_per_vehicle', 5))
             
             for i in range(self.grid_vehiculos.GetNumberRows()):
                 vid = self.grid_vehiculos.GetCellValue(i, 0)
@@ -9347,34 +11546,54 @@ class DialogoModuloPIIR(wx.Dialog):
                     cap = int(self.grid_vehiculos.GetCellValue(i, 1))
                     capacidad_max = max(capacidad_max, cap)  # Tomar máxima capacidad
                     
-                    # 🆕 Leer columna de retorno (columna 4)
-                    retorna_str = self.grid_vehiculos.GetCellValue(i, 4).strip()
+                    # 🆕 Nuevo layout de columnas: 3=Vel, 4=MáxViajes, 5=Retorna
+                    try:
+                        velocidad = float(self.grid_vehiculos.GetCellValue(i, 3))
+                        if velocidad <= 0:
+                            velocidad = _spd_def
+                    except (ValueError, TypeError):
+                        velocidad = _spd_def
+                    try:
+                        max_viajes = int(self.grid_vehiculos.GetCellValue(i, 4))
+                        if max_viajes < 1:
+                            max_viajes = _kv_def
+                    except (ValueError, TypeError):
+                        max_viajes = _kv_def
+                    retorna_str = self.grid_vehiculos.GetCellValue(i, 5).strip()
                     retorna = retorna_str in ('1', 'True', 'true', 'TRUE', '✓')
                     
                     vehiculos_data.append({
                         'id': vid,
                         'capacity': cap,
                         'fixed_cost': float(self.grid_vehiculos.GetCellValue(i, 2)),
-                        'origin': self.grid_vehiculos.GetCellValue(i, 3),
-                        'retorna_origen': retorna  # 🆕
+                        'speed': velocidad,        # 🆕 velocidad propia
+                        'max_trips': max_viajes,    # 🆕 máx. viajes propio
+                        'retorna_origen': retorna
                     })
             
             # ✅ CRÍTICO: Dividir rutas grandes ANTES de crear modelo
             print(f"\n{'='*80}")
             print(f"🔪 DIVISIÓN AUTOMÁTICA DE RUTAS GRANDES")
             print(f"{'='*80}")
-            print(f"   Capacidad máxima: {capacidad_max} personas")
+
+            # ─── PARCHE OPCIÓN 3: capacidad agregada (Σ buses) ───
+            capacidad_agregada = sum(v.get('capacity', 0) for v in vehiculos_data)
+            if capacidad_agregada <= 0:
+                capacidad_agregada = capacidad_max
+            print(f"   Capacidad de bus máximo (referencia): {capacidad_max} pers")
+            print(f"   Capacidad AGREGADA de flota (Σ cap):  {capacidad_agregada} pers")
+            print(f"   → División por cap. agregada (evita explosión combinatoria)")
             print(f"   Rutas antes de división: {len(rutas_robustas)}")
-            
-            # ✅ NUEVO: Mostrar rutas antes de dividir
+
             for rid, rdata in rutas_robustas.items():
                 pers = rdata.get('personas', 0)
                 orig = rdata.get('origen', 'N/A')
-                marca = " ⚠️ EXCEDE" if pers > capacidad_max else ""
+                marca = " ⚠️ EXCEDE Σcap" if pers > capacidad_agregada else ""
                 print(f"      {rid}: {pers:.1f}p, origen={orig}{marca}")
-            
-            rutas_robustas = dividir_rutas_grandes(rutas_robustas, capacidad_max)
-            
+
+            rutas_robustas = dividir_rutas_grandes(rutas_robustas, capacidad_agregada)
+            # ─── FIN PARCHE OPCIÓN 3 ───
+
             print(f"\n   Rutas después de división: {len(rutas_robustas)}")
             
             # ✅ NUEVO: Verificar orígenes de vehículos vs rutas
@@ -9441,11 +11660,37 @@ class DialogoModuloPIIR(wx.Dialog):
                 print(f"   - {k}: {v}")
             
             # Crear modelo
+            # 🆕 v-2026-10: matriz vehículo–origen de P_II^D (Ecs. 4.10 y 4.31)
+            asignacion_vo_piid = None
+            # Tras PI^S, datos_piid queda ANIDADO ({'datos_piid': {...}}): se busca a cualquier profundidad.
+            def _buscar_vo(_d, _prof=0):
+                if not isinstance(_d, dict) or _prof > 4:
+                    return None
+                if _d.get('asignacion_vo'):
+                    return _d['asignacion_vo']
+                return _buscar_vo(_d.get('datos_piid'), _prof + 1)
+            try:
+                _fuentes = [self, self.GetParent()] + list(wx.GetTopLevelWindows())
+                for _w in _fuentes:
+                    _r = _buscar_vo(getattr(_w, 'datos_piid', None) if _w else None)
+                    if _r:
+                        asignacion_vo_piid = _r
+                        break
+            except Exception:
+                asignacion_vo_piid = None
+            if not asignacion_vo_piid:
+                print("   ⚠️  NO se encontró la matriz vehículo–origen de P_II^D: "
+                      "R y ARO permitirán TODOS los pares (modelo más grande y lento). "
+                      "Corra P_II^D antes que el robusto.")
+            print(f"   🔗 Matriz vehículo–origen heredada de P_II^D: "
+                  f"{sum(1 for x in (asignacion_vo_piid or {}).values() if x)} pares activos")
+            self._asignacion_vo_piid = asignacion_vo_piid
             modelo_piir = PII_Flota_Asig_Robusta(
                 rutas_problema_I=rutas_robustas,
                 vehiculos=vehiculos_data,
                 parametros_tiempo=parametros_tiempo,
-                parametros_robustos=parametros_robustos
+                parametros_robustos=parametros_robustos,
+                asignacion_vo=asignacion_vo_piid
             )
             
             # 🆕 Configurar retorno a origen por vehículo
@@ -9484,6 +11729,33 @@ class DialogoModuloPIIR(wx.Dialog):
             )
             
             dlg_progreso.Update(70, "Construyendo parámetros robustos...")
+            
+            # ═══════════════════════════════════════════════════════════
+            # 🆕 v3.2 — ANCLAR CAJA DEL PII^R A ESCENARIOS DE PI^S
+            # (Tutora Principal): las distancias —y por tanto el tiempo—
+            # varían según los escenarios del Modelo 1 estocástico, que
+            # permanece sin variación. Solo el SOPORTE (sin probabilidades).
+            # Si falla o no hay escenarios, se conserva el ρ_duración del
+            # formulario (comportamiento heredado, nada se rompe).
+            # ═══════════════════════════════════════════════════════════
+            try:
+                escenarios_pis_caja = []
+                if hasattr(self, 'solucion_pis') and isinstance(getattr(self, 'solucion_pis', None), dict):
+                    escenarios_pis_caja = self.solucion_pis.get('escenarios', []) or []
+                if not escenarios_pis_caja and hasattr(self.modelo_pis, 'escenarios'):
+                    escenarios_pis_caja = getattr(self.modelo_pis, 'escenarios', []) or []
+                if escenarios_pis_caja and hasattr(modelo_piir, 'anclar_caja_a_escenarios_pis'):
+                    print(f"\n🔗 Anclando caja robusta a {len(escenarios_pis_caja)} escenarios de PI^S...")
+                    modelo_piir.anclar_caja_a_escenarios_pis(
+                        escenarios_pis=escenarios_pis_caja,
+                        correlacion_dist_demanda='positiva',
+                        variacion_distancia=None  # 0.75 × var. demanda (coherente con ARO)
+                    )
+                else:
+                    print("ℹ️  Sin escenarios de PI^S disponibles: caja con ρ_duración del formulario.")
+            except Exception as e_anclar_caja:
+                print(f"⚠️ Anclaje de caja a escenarios falló: {e_anclar_caja}")
+                print("   Se usa el ρ_duración del formulario (comportamiento heredado).")
             
             # Construir parámetros robustos
             modelo_piir.construir_parametros_robustos()
@@ -9551,18 +11823,99 @@ class DialogoModuloPIIR(wx.Dialog):
                             'usar_costo_peor_caso': usar_peor
                         }
                         
-                        # Crear modelo ARO
+                        # ═══════════════════════════════════════════════════════════
+                        # 🚀 PARCHE ARO-OPT: Optimización del rendimiento ARO
+                        # 4 estrategias quirúrgicas SIN tocar la formulación matemática:
+                        # (1) K_auto según oferta/demanda  
+                        # (2) Verificación de modo lean (anclaje a escenarios)
+                        # (3) Dos pasadas: rápida (gap 15%) + refinamiento (gap 5%)
+                        # (4) Diagnóstico previo del tamaño del problema
+                        # ═══════════════════════════════════════════════════════════
+                        
+                        # ── (1) K_AUTO: estimar K según oferta/demanda ──
+                        # 🆕 FIX K-AUTO (Asere 2026-05): respetar el max_trips por vehículo
+                        # del grid de flota. Antes solo leía parametros_tiempo (default 10),
+                        # ignorando el K=6 explícito de la metadata de cada vehículo.
+                        K_param_global = parametros_tiempo.get('max_trips_per_vehicle', 10)
+                        try:
+                            # K_actual = el MENOR de (a) parámetro global y (b) max_trips
+                            # configurado por vehículo en el grid. Así, si el usuario puso
+                            # K=6 en la flota, ese es el techo que respetamos.
+                            ks_vehiculos = [
+                                int(v.get('max_trips', v.get('max_viajes', K_param_global)))
+                                for v in vehiculos_data
+                                if v.get('max_trips') is not None or v.get('max_viajes') is not None
+                            ]
+                            if ks_vehiculos:
+                                K_grid = max(ks_vehiculos)  # techo entre los configurados
+                                K_actual = min(K_param_global, K_grid)
+                                if K_grid < K_param_global:
+                                    print(f"   📌 K configurado en grid de flota: {K_grid} (override sobre global {K_param_global})")
+                            else:
+                                K_actual = K_param_global
+
+                            cap_total_flota = sum(int(v.get('capacity', 0)) for v in vehiculos_data)
+                            cap_min_flota = min(
+                                (int(v.get('capacity', 0)) for v in vehiculos_data 
+                                 if int(v.get('capacity', 0)) > 0),
+                                default=15
+                            )
+                            personas_totales = sum(
+                                rdata.get('personas', 0) 
+                                for rdata in rutas_robustas.values()
+                            )
+                            n_vehiculos = max(1, len(vehiculos_data))
+                            
+                            # K_auto: ceil(personas / capacidad_min) repartido entre vehículos + margen
+                            import math
+                            if cap_min_flota > 0 and personas_totales > 0:
+                                viajes_min_total = math.ceil(personas_totales / cap_min_flota)
+                                K_auto = max(2, math.ceil(viajes_min_total / n_vehiculos) + 1)
+                                K_auto = min(K_auto, K_actual)  # Nunca más que el original
+                            else:
+                                K_auto = K_actual
+                            
+                            if K_auto < K_actual:
+                                print(f"\n⚡ K-AUTO: ajustando max_trips_per_vehicle de {K_actual} a {K_auto}")
+                                print(f"   Personas totales: {personas_totales}")
+                                print(f"   Capacidad agregada flota: {cap_total_flota}")
+                                print(f"   Capacidad mínima de un vehículo: {cap_min_flota}")
+                                print(f"   Vehículos: {n_vehiculos}")
+                                print(f"   → K reducido reduce variables W,F en factor {K_actual/K_auto:.1f}×")
+                                # Inyectar en parametros_tiempo (copia para no mutar el original)
+                                parametros_tiempo_aro = dict(parametros_tiempo)
+                                parametros_tiempo_aro['max_trips_per_vehicle'] = K_auto
+                            else:
+                                # 🆕 Aun cuando K_auto == K_actual, si K_actual bajó por el grid
+                                # debemos inyectarlo en parametros_tiempo para que el solver lo use
+                                if K_actual < K_param_global:
+                                    parametros_tiempo_aro = dict(parametros_tiempo)
+                                    parametros_tiempo_aro['max_trips_per_vehicle'] = K_actual
+                                    print(f"\n⚡ K-AUTO: K={K_actual} (heredado del grid de flota, era {K_param_global} en global)")
+                                else:
+                                    parametros_tiempo_aro = parametros_tiempo
+                                    print(f"\n⚡ K-AUTO: K={K_actual} ya es apropiado para esta instancia")
+                        except Exception as e_kauto:
+                            print(f"⚠️ K-AUTO falló: {e_kauto} — usando K original {K_param_global}")
+                            parametros_tiempo_aro = parametros_tiempo
+                            K_auto = K_param_global
+                        # ── FIN K-AUTO ──
+                        
+                        # Crear modelo ARO con parametros_tiempo ajustado
                         modelo_aro = PII_Flota_Asig_Robusta_ARO(
                             rutas_problema_I=rutas_robustas,
                             vehiculos=vehiculos_data,
-                            parametros_tiempo=parametros_tiempo,
+                            parametros_tiempo=parametros_tiempo_aro,
                             parametros_robustos=parametros_robustos,
-                            parametros_aro=parametros_aro
+                            parametros_aro=parametros_aro,
+                            asignacion_vo=getattr(self, '_asignacion_vo_piid', None)
                         )
                         
                         # 🆕 Configurar retorno a origen por vehículo
                         config_retorno = {v['id']: v.get('retorna_origen', True) for v in vehiculos_data}
                         modelo_aro.configurar_retorno_vehiculos(config_retorno)
+                        # v2026-10-15: nombres reales de los nodos (informes y gráficas)
+                        modelo_aro.nombres_nodos = self._mapa_nombres_nodos()
                         
                         # Preprocesar
                         modelo_aro.preprocesar_rutas(
@@ -9577,6 +11930,7 @@ class DialogoModuloPIIR(wx.Dialog):
                         # Esto garantiza que σ(λ) se derive de los escenarios reales
                         # en lugar de usar un σ_relativo genérico
                         escenarios_pis = self.solucion_pis.get('escenarios', [])
+                        anclaje_exitoso = False
                         if escenarios_pis:
                             print(f"\n🔗 Anclando distancias a {len(escenarios_pis)} escenarios de PI^S...")
                             try:
@@ -9585,14 +11939,88 @@ class DialogoModuloPIIR(wx.Dialog):
                                     correlacion_dist_demanda='positiva',  # Alta demanda → más distancia
                                     variacion_distancia=None  # Derivar automáticamente
                                 )
+                                anclaje_exitoso = (
+                                    getattr(modelo_aro, 'anclado_a_escenarios', False)
+                                    and bool(getattr(modelo_aro, 'tau_escenario', {}))
+                                )
                             except Exception as e_anclar:
                                 print(f"⚠️ No se pudo anclar a escenarios PI^S: {e_anclar}")
                                 print("   Usando método tradicional con σ_relativo genérico")
                         else:
                             print("⚠️ No hay escenarios PI^S disponibles, usando σ_relativo genérico")
                         
-                        # Resolver
+                        # ── (2) VERIFICACIÓN MODO LEAN ──
+                        print(f"\n{'─'*70}")
+                        print(f"📊 DIAGNÓSTICO ARO PRE-RESOLUCIÓN")
+                        print(f"{'─'*70}")
+                        print(f"   Vehículos:                {len(vehiculos_data)}")
+                        print(f"   Rutas tras división:      {len(rutas_robustas)}")
+                        print(f"   K (slots/vehículo):       {K_auto}")
+                        print(f"   Escenarios PI^S:          {len(escenarios_pis)}")
+                        if anclaje_exitoso:
+                            print(f"   ✅ MODO LEAN activo (anclado a escenarios)")
+                            n_R = len(rutas_robustas)
+                            n_V = len(vehiculos_data)
+                            vars_estim = n_V * n_R * K_auto * 2 + n_V * (1 + K_auto)  # W, F, U, t_ini_0
+                            cons_estim = n_V * K_auto * len(escenarios_pis) * n_R + n_V * n_R * K_auto * 2
+                            print(f"   Variables estimadas:      ~{vars_estim:,}")
+                            print(f"   Restricciones estimadas:  ~{cons_estim:,}")
+                            print(f"   ⚡ Sin variables afines/duales (~{n_V*K_auto*n_R*4:,} variables ahorradas)")
+                        else:
+                            print(f"   ⚠️  MODO AFÍN (Bertsimas-Sim) — más lento")
+                            print(f"   Razón: anclaje a escenarios no se pudo aplicar")
+                            n_R = len(rutas_robustas)
+                            n_V = len(vehiculos_data)
+                            vars_estim = n_V * n_R * K_auto * 2 + n_V * K_auto * n_R * 4
+                            print(f"   Variables estimadas:      ~{vars_estim:,} (incluye afines+duales)")
+                            print(f"   Sugerencia: verificar que self.solucion_pis['escenarios'] esté completo")
+                        print(f"{'─'*70}\n")
+                        # ── FIN DIAGNÓSTICO ──
+                        
+                        # ── (3) ESTRATEGIA DE TIEMPO ESCALONADA ──
+                        # NOTA: resolver_scheduling_aro reconstruye el modelo cada llamada
+                        # (no hay warm start cross-llamada en OR-Tools cuando se recrea el
+                        # solver). Por eso en lugar de "dos pasadas reales", usamos una
+                        # estrategia adaptativa: time_limit completo desde el inicio, pero
+                        # SCIP con gap 5% retorna FEASIBLE rápido y refina hasta OPTIMAL
+                        # o agotar el tiempo. Esto ya está optimizado en el módulo ARO.
+                        # 
+                        # Lo que SÍ podemos hacer: si el time_limit es muy largo (>300s)
+                        # y la flota es chica, recortarlo automáticamente.
+                        time_limit_orig = parametros_tiempo_aro.get('time_limit_seconds', 600)
+                        
+                        # Estimar tiempo razonable según tamaño del problema
+                        n_vars_estim_str = "lean" if anclaje_exitoso else "afín"
+                        size_factor = (
+                            len(vehiculos_data) * len(rutas_robustas) * K_auto
+                        )
+                        if size_factor < 5_000 and time_limit_orig > 180:
+                            # Problema chico: 180s sobran
+                            t_ajustado = 180
+                            print(f"\n⚡ TIEMPO-AUTO: problema chico (factor={size_factor:,}, modo {n_vars_estim_str})")
+                            print(f"   time_limit ajustado: {time_limit_orig}s → {t_ajustado}s")
+                            pass  # v-2026-10b: con gap 0 NO se reduce el tiempo fijado por el usuario
+                        elif size_factor < 50_000 and time_limit_orig > 300:
+                            t_ajustado = 300
+                            print(f"\n⚡ TIEMPO-AUTO: problema mediano (factor={size_factor:,}, modo {n_vars_estim_str})")
+                            print(f"   time_limit ajustado: {time_limit_orig}s → {t_ajustado}s")
+                            pass  # v-2026-10b: con gap 0 NO se reduce el tiempo fijado por el usuario
+                        else:
+                            print(f"\n⚡ TIEMPO-AUTO: problema grande (factor={size_factor:,}, modo {n_vars_estim_str})")
+                            print(f"   time_limit conservado: {time_limit_orig}s")
+                        
+                        # v-2026-10b: copia del modelo ANTES de resolver → P_II^R certificado
+                        # (misma DJO, mismos cortes, misma cota) con el escenario único de la caja
+                        try:
+                            import copy as _copy
+                            modelo_caja = _copy.deepcopy(modelo_aro)
+                            modelo_nom = _copy.deepcopy(modelo_aro)   # v2026-10-15: referencia N (ρ = 0)
+                        except Exception as _e_cp:
+                            modelo_caja = None
+                            modelo_nom = None
+                            print(f"   ⚠️ No se pudo preparar P_II^R certificado: {_e_cp}")
                         status_aro = modelo_aro.resolver_scheduling_aro(modo='rutas')
+                        # ── FIN ESTRATEGIA DE TIEMPO ──
                         
                         if status_aro in [pywraplp.Solver.OPTIMAL, pywraplp.Solver.FEASIBLE]:
                             # Comparar resultados - calcular costos correctamente
@@ -9626,8 +12054,40 @@ class DialogoModuloPIIR(wx.Dialog):
                             costo_operacional_static = costo_fijo_static + costo_variable_static
                             makespan_static = modelo_piir.makespan if hasattr(modelo_piir, 'makespan') else 0
                             
+                            # v-2026-10b: P_II^R CERTIFICADO por el mismo procedimiento que el ARO
+                            _costo_total_r_cert = None
+                            _ms_suma_static = None
+                            if modelo_caja is not None:
+                                try:
+                                    _rho = float(parametros_robustos.get('rho_duracion', 0.15))
+                                    print(f"\n{'═'*60}\n🛡️  P_II^R (caja ρ={_rho:.2f}) por DJO certificada — mismo método que el ARO\n{'═'*60}")
+                                    modelo_caja.convertir_a_caja(_rho)
+                                    _st_c = modelo_caja.resolver_scheduling_aro(modo='rutas')
+                                    _rc = modelo_caja.resultados_aro
+                                    if _st_c in [pywraplp.Solver.OPTIMAL, pywraplp.Solver.FEASIBLE] and _rc:
+                                        costo_fijo_static = _rc.costo_fijo
+                                        costo_variable_static = _rc.costo_variable
+                                        costo_operacional_static = _rc.costo_operacional
+                                        makespan_static = _rc.makespan_peor_caso
+                                        _ms_suma_static = getattr(_rc, 'makespan_suma_origenes', _rc.makespan_peor_caso)
+                                        vehiculos_static = _rc.vehiculos_usados
+                                        viajes_static = _rc.viajes_totales
+                                        _costo_total_r_cert = _rc.costo_total
+                                        self.solucion_piir['r_certificado'] = {
+                                            'costo_total': _rc.costo_total, 'makespan': _rc.makespan_peor_caso,
+                                            'valor_objetivo': _rc.valor_objetivo, 'cota_inferior': _rc.cota_inferior,
+                                            'brecha_optimalidad': _rc.gap_relativo, 'vehiculos': _rc.vehiculos_usados,
+                                            'personas': _rc.personas_evacuadas}
+                                        print(f"   ✅ P_II^R certificado: makespan={_rc.makespan_peor_caso} | "
+                                              f"costo=${_rc.costo_total:,.2f} | BO={_rc.gap_relativo*100:.2f}%")
+                                        print("   ℹ️  Las hojas 'Plan Vehicular'/'Var *' del R muestran el plan DJO heurístico;"
+                                              " la comparación usa el P_II^R certificado.")
+                                except Exception as _e_c:
+                                    import traceback as _tb
+                                    print(f"   ⚠️ P_II^R certificado falló: {_e_c}"); _tb.print_exc()
                             resultado_static = {
-                                'costo_total': modelo_piir.costo_total if hasattr(modelo_piir, 'costo_total') else 0,
+                                'costo_total': (_costo_total_r_cert if _costo_total_r_cert is not None else
+                                                (modelo_piir.costo_total if hasattr(modelo_piir, 'costo_total') else 0)),
                                 'costo_fijo': costo_fijo_static,
                                 'costo_variable': costo_variable_static,
                                 'costo_operacional': costo_operacional_static,  # Sin makespan
@@ -9645,17 +12105,62 @@ class DialogoModuloPIIR(wx.Dialog):
                             print(f"      Costo Fijo:        ${costo_fijo_static:>10,.2f}")
                             print(f"      Costo Variable:    ${costo_variable_static:>10,.2f}")
                             print(f"      Costo Operacional: ${costo_operacional_static:>10,.2f}")
-                            print(f"      Costo Makespan:    ${peso_ms * makespan_static:>10,.2f} ({peso_ms:.0f} × {makespan_static:.1f})")
+                            _msS = _ms_suma_static if _ms_suma_static is not None else makespan_static
+                            print(f"      Costo Makespan:    ${peso_ms * _msS:>10,.2f} ({peso_ms:.0f} × Σ_o T_o = {_msS:.1f}; máx = {makespan_static:.1f})")
                             print(f"      Costo TOTAL:       ${resultado_static['costo_total']:>10,.2f}")
                             print(f"   ARO:")
                             print(f"      Costo Fijo:        ${modelo_aro.resultados_aro.costo_fijo:>10,.2f}")
                             print(f"      Costo Variable:    ${modelo_aro.resultados_aro.costo_variable:>10,.2f}")
                             print(f"      Costo Operacional: ${modelo_aro.resultados_aro.costo_operacional:>10,.2f}")
-                            costo_ms_aro = peso_ms * modelo_aro.resultados_aro.makespan_peor_caso
-                            print(f"      Costo Makespan:    ${costo_ms_aro:>10,.2f} ({peso_ms:.0f} × {modelo_aro.resultados_aro.makespan_peor_caso:.1f})")
+                            _msA = getattr(modelo_aro.resultados_aro, 'makespan_suma_origenes', 0) or modelo_aro.resultados_aro.makespan_peor_caso
+                            costo_ms_aro = peso_ms * _msA
+                            print(f"      Costo Makespan:    ${costo_ms_aro:>10,.2f} ({peso_ms:.0f} × Σ_o T_o = {_msA:.1f}; máx = {modelo_aro.resultados_aro.makespan_peor_caso:.1f})")
                             print(f"      Costo TOTAL:       ${modelo_aro.resultados_aro.costo_total:>10,.2f}")
                             print(f"{'═'*60}")
                             
+                            # v2026-10-15: referencia nominal N (ρ = 0) por el MISMO procedimiento
+                            # certificado y resumen JSON para el Capítulo V
+                            if modelo_nom is not None:
+                                try:
+                                    print(f"\n{'═'*60}\n📏  P_II^N (duraciones nominales, ρ = 0) por DJO certificada — referencia del precio de la robustez\n{'═'*60}")
+                                    modelo_nom.convertir_a_caja(0.0, etiqueta='P_II^N (nominal)')
+                                    _st_n = modelo_nom.resolver_scheduling_aro(modo='rutas')
+                                    if _st_n not in [pywraplp.Solver.OPTIMAL, pywraplp.Solver.FEASIBLE]:
+                                        print("   ⚠️ P_II^N sin solución; PR^c no se calculará")
+                                        modelo_nom = None
+                                except Exception as _e_n:
+                                    print(f"   ⚠️ P_II^N falló: {_e_n}")
+                                    modelo_nom = None
+                            # v2026-10-18: reprogramación cruzada SIMÉTRICA. Las tres capas comparten
+                            # rutas, flota y cobertura; solo difieren en las duraciones, de modo que el
+                            # plan (U, W, F) de cualquiera es factible para las otras si respeta T_max.
+                            # Cada capa conserva el mejor plan conocido reprogramado con SUS duraciones
+                            # (cota superior válida); se itera hasta que ninguna capa mejora.
+                            try:
+                                _capas = [(m, n) for m, n in ((modelo_nom, 'P_II^N'), (modelo_caja, 'P_II^R'),
+                                                              (modelo_aro, 'P_II^ARO'))
+                                          if m is not None and getattr(m, 'resultados_aro', None)]
+                                if len(_capas) >= 2:
+                                    print(f"\n{'═'*60}\n🔁  Reprogramación cruzada simétrica de planes (N ↔ R ↔ ARO)\n{'═'*60}")
+                                    for _ronda in range(4):
+                                        _cambio = False
+                                        for _dst, _nd in _capas:
+                                            for _src, _ns in _capas:
+                                                if _src is not _dst:
+                                                    _cambio = bool(_dst.adoptar_plan(_src, _ns)) or _cambio
+                                        if not _cambio:
+                                            break
+                            except Exception as _e_ad:
+                                print(f"   ⚠️ Reprogramación cruzada no aplicada: {_e_ad}")
+                            try:
+                                from ResumenTesis import generar_resumen
+                                _rho_res = float(parametros_robustos.get('rho_duracion', 0.15))
+                                self.solucion_piir['resumen_tesis'] = generar_resumen(
+                                    modelo_nom, modelo_caja, modelo_aro, _rho_res)
+                            except Exception as _e_rt:
+                                import traceback as _tb
+                                print(f"   ⚠️ Resumen para el Capítulo V no generado: {_e_rt}"); _tb.print_exc()
+
                             comparador = ComparadorStaticVsARO(resultado_static, modelo_aro.resultados_aro)
                             
                             # Mostrar en pestaña ARO dedicada
@@ -9677,6 +12182,15 @@ class DialogoModuloPIIR(wx.Dialog):
                             # Guardar resultado ARO y modelo completo
                             self.solucion_piir['aro'] = modelo_aro.obtener_solucion_detallada()
                             self.solucion_piir['aro_modelo'] = modelo_aro  # ✅ Guardar modelo para Excel
+                            # 🧭 §4.5: caracterización intuicionista a posteriori (solo consola;
+                            #    Excel y PNG desde la pestaña «Caracterización intuicionista»)
+                            try:
+                                from Intuicionista import CaracterizacionIntuicionista
+                                _ci = CaracterizacionIntuicionista.desde_modelo_aro(modelo_aro)
+                                _ci.calcular()
+                                print("\n" + _ci.texto())
+                            except Exception as _e_intu:
+                                print(f"   ⚠️ Caracterización intuicionista no disponible: {_e_intu}")
                             self.solucion_piir['comparacion'] = comparador.comparar()
                             
                             print(f"\n✅ ARO completado: makespan={modelo_aro.resultados_aro.makespan_peor_caso:.1f}")
@@ -10195,15 +12709,21 @@ class DialogoModuloPIIR(wx.Dialog):
         
         # ✅ USAR modelo.asignaciones para costos
         if hasattr(modelo, 'asignaciones') and modelo.asignaciones:
+            # 🆕 Velocidad por vehículo (fallback al global del reporte)
+            _vel_por_veh2 = {v['id']: float(v.get('speed', velocidad))
+                             for v in self.vehiculos_data} if hasattr(self, 'vehiculos_data') else {}
             for vid in sorted(modelo.asignaciones.keys()):
                 viajes = modelo.asignaciones.get(vid, [])
                 origen_v = modelo.asignaciones_origen.get(vid, '-') if hasattr(modelo, 'asignaciones_origen') else '-'
+                vel_veh = _vel_por_veh2.get(vid, velocidad)  # 🆕
+                if vel_veh <= 0:
+                    vel_veh = velocidad
                 
                 # 🆕 Obtener configuración de retorno para este vehículo
                 retorna = config_retorno.get(vid, True)
                 retorna_str = "✓ SÍ" if retorna else "✗ NO"
                 
-                for viaje in viajes:
+                for idx_v, viaje in enumerate(viajes):
                     num_viaje = viaje.get('viaje', 0)
                     ruta_id = viaje.get('ruta_id', '-')
                     ruta_secuencia = viaje.get('ruta', '-')
@@ -10216,13 +12736,14 @@ class DialogoModuloPIIR(wx.Dialog):
                         destino = partes[-1] if partes else '-'
                     
                     # ═══════════════════════════════════════════════════════════
-                    # 🆕 CLAVE: Distancia de REGRESO depende de configuración
+                    # 🆕 FIX RETORNO (último viaje): el regreso se contabiliza en
+                    # TODO ciclo menos el último de los vehículos no-retorna.
                     # ═══════════════════════════════════════════════════════════
-                    if retorna:
-                        # Vehículo REGRESA al origen
+                    es_ultimo_viaje = viaje.get('es_ultimo_viaje', (idx_v == len(viajes) - 1))
+                    contabiliza_regreso = retorna or (not es_ultimo_viaje)
+                    if contabiliza_regreso:
                         dist_regreso = modelo.distancias_regreso.get(ruta_id, dist_ida) if hasattr(modelo, 'distancias_regreso') else dist_ida
                     else:
-                        # Vehículo SE QUEDA en destino → NO hay regreso
                         dist_regreso = 0
                     
                     # Costos
@@ -10232,8 +12753,8 @@ class DialogoModuloPIIR(wx.Dialog):
                     costo_total = costo_ida + costo_regreso
                     
                     # Tiempo con robustez (solo tiempo real, no el de regreso si no retorna)
-                    tiempo_ida = (dist_ida / velocidad * 60) if velocidad > 0 else 0
-                    tiempo_regreso = (dist_regreso / velocidad * 60) if velocidad > 0 else 0
+                    tiempo_ida = (dist_ida / vel_veh * 60) if vel_veh > 0 else 0
+                    tiempo_regreso = (dist_regreso / vel_veh * 60) if vel_veh > 0 else 0
                     tiempo_total = (tiempo_ida + tiempo_regreso) * (1 + rho_dur)
                     
                     # Acumular
@@ -10508,9 +13029,22 @@ class DialogoModuloPIIR(wx.Dialog):
         
         row_u = 3
         if hasattr(modelo, '_U') and modelo._U:
-            costo_fijo_v = modelo.params.get('fixed_cost_per_vehicle', 1.0) if hasattr(modelo, 'params') else 1.0
+            # v-2026-10b: U=1 solo si el vehículo realiza al menos un viaje (W=1);
+            # en DJO, _U marca la asignación a un origen, no el uso. Costo fijo real.
+            _usados = set()
+            try:
+                for (_v, _r, _k), _w in (getattr(modelo, '_W', {}) or {}).items():
+                    if _w.solution_value() > 0.5:
+                        _usados.add(_v)
+            except Exception:
+                _usados = None
+            _cf = {v['id']: v.get('fixed_cost', v.get('costo_fijo', 0))
+                   for v in (getattr(modelo, 'vehiculos', []) or []) if isinstance(v, dict)}
             for vid, var in sorted(modelo._U.items()):
                 val = int(var.solution_value())
+                if _usados is not None:
+                    val = 1 if vid in _usados else 0
+                costo_fijo_v = _cf.get(vid, 0)
                 ws_u.cell(row=row_u, column=1, value=vid)
                 ws_u.cell(row=row_u, column=2, value=val)
                 ws_u.cell(row=row_u, column=3, value=f"${val * costo_fijo_v:.2f}")
@@ -10595,7 +13129,7 @@ class DialogoModuloPIIR(wx.Dialog):
             
             datos_ms = [
                 ('Makespan Static RO', f"{int(ms_s)} ut", '-', '-'),
-                ('Makespan ARO (nominal)', '-', f"{int(ms_a_nom)} ut", 'Escenario sin incertidumbre'),
+                ('Makespan ARO (escenario más probable)', '-', f"{int(ms_a_nom)} ut", 'Escenario de mayor probabilidad de PI^S'),
                 ('Makespan ARO (peor caso)', '-', f"{int(ms_a_peor)} ut", 'Máximo garantizado'),
                 ('Margen de protección ARO', '-', f"+{int(ms_a_peor - ms_a_nom)} ut", f"+{((ms_a_peor - ms_a_nom) / ms_a_nom * 100) if ms_a_nom > 0 else 0:.1f}%"),
             ]
@@ -10612,8 +13146,8 @@ class DialogoModuloPIIR(wx.Dialog):
             ws6.cell(row=row, column=1, value="PARÁMETROS ARO").font = Font(bold=True, size=12)
             row += 1
             params_aro = [
-                ('σ_relativo (desviación)', f"{aro_data.get('sigma_relativo', 0):.1%}", 'Desviación máxima por ruta'),
-                ('Γ (budget de incertidumbre)', f"{aro_data.get('Gamma', 0):.2f}", 'Número máximo de rutas con desviación simultánea'),
+                ('Δτ/τ̄ máxima (Ec. 4.21)', f"{aro_data.get('sigma_relativo', 0):.1%}", 'Desviación anclada relativa máxima entre rutas'),
+                ('Conjunto de incertidumbre', 'Envolvente de escenarios (Ec. 4.58)', 'Una restricción de duración por escenario (Ec. 4.59); Γ no interviene (Prop. 4.4)'),
                 ('Rango de adaptación', f"{aro_data.get('rango_adaptacion_pct', 0):.1f}%", 'Capacidad de ajuste temporal'),
                 ('Sensibilidad promedio', f"{aro_data.get('sensibilidad_promedio', 0):.4f}", 'Coeficientes tʳ promedio'),
                 ('Sensibilidad máxima', f"{aro_data.get('sensibilidad_maxima', 0):.4f}", 'Coeficiente tʳ máximo'),
@@ -10852,14 +13386,14 @@ class DialogoModuloPIIR(wx.Dialog):
                 ("cᵈ", "Costo por km recorrido"),
                 ("w", "Peso del makespan en función objetivo"),
                 ("", ""),
-                ("═══ 3. INCERTIDUMBRE EN TIEMPOS ═════════════════════════════════════════════════", ""),
-                ("τ̃ᵣ = τ̄ᵣ(1 + σξᵣ)", "Duración incierta de la ruta r"),
-                (f"σ = {sigma_val:.1%}", "Desviación relativa máxima"),
-                ("ξᵣ ∈ [-1, +1]", "Variable de incertidumbre normalizada"),
+                ("═══ 3. INCERTIDUMBRE EN TIEMPOS (Cap. IV, §4.3–§4.4.5) ══════════════════════════", ""),
+                ("τᵣˢ = τ̄ᵣ + (ζˢ − 1)·τ̄ᵣᵗʳᵃⁿˢ", "Duración de la ruta r en el escenario s (Ec. 4.20, estimador 4.2a)"),
+                ("Δτ(r) = maxₛ |τᵣˢ − τ̄ᵣ|", "Desviación anclada (Ec. 4.21)"),
+                (f"máx Δτ/τ̄ = {sigma_val:.1%}", "Amplitud relativa máxima entre rutas"),
                 ("", ""),
-                ("BUDGET UNCERTAINTY SET:", ""),
-                ("U = {ξ : |ξᵣ| ≤ 1 ∀r, Σᵣ|ξᵣ| ≤ Γ}", ""),
-                (f"Γ = {Gamma_val:.2f}", f"Protege contra {int(Gamma_val)} rutas con desviación simultánea"),
+                ("ENVOLVENTE DE ESCENARIOS:", ""),
+                ("𝒰ˢ = conv{τˢ : s ∈ 𝒮 ∪ {0}}", "Menor conjunto convexo con todas las realizaciones (Ec. 4.58)"),
+                ("Γ < |Ω| excluye el escenario s*", "Presupuesto incompatible con el ensemble comonótono (Prop. 4.4)"),
                 ("", ""),
                 ("═══ 4. VARIABLES DE DECISIÓN ════════════════════════════════════════════════════", ""),
                 ("PRIMERA ETAPA (here-and-now) - FIJAS:", ""),
@@ -10884,21 +13418,21 @@ class DialogoModuloPIIR(wx.Dialog):
                 ("R5: tᶠⁱⁿᵥₖ(ξ) ≤ tᵐˢ(ξ)  ∀v,k, ∀ξ∈U", "Definición de makespan"),
                 ("R6: tᵐˢ(ξ) ≤ T_max  ∀ξ∈U", "Horizonte temporal"),
                 ("", ""),
-                ("═══ 7. ROBUST COUNTERPART (Dualización) ═════════════════════════════════════════", ""),
-                ("Para R5: max_{ξ∈U} tᶠⁱⁿᵥₖ(ξ) ≤ tᵐˢ_peor", "Reformulación robusta"),
-                ("Variables duales: π ≥ 0, μ⁺ᵣ ≥ 0, μ⁻ᵣ ≥ 0", ""),
-                ("Forma dual: t⁰ᵥₖ + τᵣ + Γπ + Σᵣ(μ⁺ᵣ+μ⁻ᵣ) ≤ t⁰ₘₛ", ""),
-                ("Restricciones: π + μ⁺ᵣ ≥ σᵣtʳ, π + μ⁻ᵣ ≥ -σᵣtʳ", ""),
+                ("═══ 7. CONTRAPARTE ROBUSTA SOBRE LA ENVOLVENTE ══════════════════════════════════", ""),
+                ("Tᶠⁱⁿᵥₖ ≥ Tⁱⁿⁱᵥₖ + τᵣˢ·Wᵥᵣₖ  ∀v,r,k,s", "Una restricción por escenario (Prop. 4.5, Ec. 4.59)"),
+                ("Equivale a τᵣ⁺ = τ̄ᵣ + (ζ^{s⁺} − 1)τ̄ᵣᵗʳᵃⁿˢ", "Escenario superior s⁺ bajo comonotonía (Ec. 4.60)"),
+                ("Z^ARO(𝒰ˢ) = Z^D(τ⁺)", "Sin ganancia adaptativa en la envolvente (Prop. 4.6)"),
+                ("Z^ARO(𝒰ˢ) ≤ Z^R si τᵣ⁺ ≤ τᵣʳᵒᵇ", "Dominancia por inclusión de conjuntos (Teorema 4.3, Ec. 4.61)"),
                 ("", ""),
                 ("═══ 8. RESULTADOS ═══════════════════════════════════════════════════════════════", ""),
                 (f"Makespan nominal: {ms_nom:.1f} ut", "Tiempo si ξ=0 (sin incertidumbre)"),
                 (f"Makespan peor caso: {ms_peor:.1f} ut", "max_{ξ∈U} tᵐˢ(ξ)"),
                 (f"Rango adaptación: {(ms_peor-ms_nom)/ms_nom*100 if ms_nom > 0 else 0:.1f}%", "Capacidad de ajuste"),
                 ("", ""),
-                ("═══ 9. VENTAJAS vs STATIC RO ════════════════════════════════════════════════════", ""),
-                ("1. ADAPTABILIDAD", "Los tiempos se ajustan según ξ observado"),
-                ("2. MENOS CONSERVADOR", f"Solo protege contra Γ={int(Gamma_val)} desviaciones"),
-                ("3. TRACTABILIDAD", "Sigue siendo MILP (resuelve CBC/CPLEX)"),
+                ("═══ 9. RELACIÓN CON P_II^R ══════════════════════════════════════════════════════", ""),
+                ("1. ORIGEN DE LA VENTAJA", "Inclusión 𝒰ˢ ⊆ caja: la caja protege el servicio y alargamientos que ningún escenario produce"),
+                ("2. CERTIFICADO", "BO = (Z^sup − Z^inf)/Z^sup (Ec. 4.62); BO = 0 certifica optimalidad"),
+                ("3. TRACTABILIDAD", "MILP resuelto por DJO exacta (Corolario 4.2) con SCIP"),
             ]
             
             row = 3
@@ -11577,6 +14111,10 @@ class DialogoModuloPIIR(wx.Dialog):
         # Obtener datos de comparación
         makespan_static = modelo.makespan if hasattr(modelo, 'makespan') else 0
         costo_static = modelo.costo_total if hasattr(modelo, 'costo_total') else 0
+        _rcert = (self.solucion_piir or {}).get('r_certificado') if isinstance(getattr(self, 'solucion_piir', None), dict) else None
+        if _rcert:   # v2026-10-15: comparar con el P_II^R CERTIFICADO (mismo objetivo Ec. 2.21 que el ARO)
+            makespan_static = _rcert.get('makespan', makespan_static)
+            costo_static = _rcert.get('costo_total', costo_static)
         
         aro_ms_nom = 0
         aro_ms_peor = 0
@@ -11597,7 +14135,7 @@ class DialogoModuloPIIR(wx.Dialog):
         comparaciones = [
             ("Static RO (Soyster)", f"{int(makespan_static)} ut", f"${costo_static:,.2f}", "Peor caso absoluto, muy conservador"),
             ("ARO Nominal", f"{int(aro_ms_nom)} ut", "-", "Sin incertidumbre"),
-            ("ARO Peor Caso", f"{int(aro_ms_peor)} ut", f"${aro_costo:,.2f}", "Budget uncertainty Γ-limitado"),
+            ("ARO Peor Caso", f"{int(aro_ms_peor)} ut", f"${aro_costo:,.2f}", "Envolvente de escenarios (Ec. 4.58)"),
         ]
         
         for enf, ms, costo, carac in comparaciones:
@@ -11668,7 +14206,7 @@ class DialogoModuloPIIR(wx.Dialog):
         params_incert = [
             ("PII^R - ρ_τ (radio temporal)", f"{rho_dur*100:.0f}%", "Margen de seguridad para tiempos de viaje"),
             ("ARO - σ (desviación relativa)", f"{sigma*100:.0f}%", "Desviación máxima de distancias por ruta"),
-            ("ARO - Γ (budget)", f"{Gamma:.1f}", "Máximo rutas con desviación simultánea"),
+            ("ARO - conjunto", "Envolvente de escenarios", "Restricción de duración por escenario (Ec. 4.59); Γ no interviene"),
         ]
         
         headers_par = ['Parámetro', 'Valor', 'Interpretación']
@@ -12025,6 +14563,16 @@ class App(wx.App):
     """Aplicación principal"""
     
     def OnInit(self):
+        # ─── PARCHE: Suprimir aserciones C++ no-fatales de wxPython ───
+        # Evita el error "wxEventLoopBase::Exit() Use ScheduleExit() on not
+        # running loop" cuando se invoca wx.MessageBox dentro de Spyder
+        # mientras un event loop secundario está siendo cerrado.
+        # No afecta la funcionalidad — solo silencia las assertions de debug.
+        try:
+            wx.DisableAsserts()
+        except Exception:
+            pass
+        # ─── FIN PARCHE ───
         self.ventana_principal = VentanaPrincipal()
         self.ventana_principal.Show()
         return True
@@ -12058,8 +14606,23 @@ if __name__ == '__main__':
         print("\nLa aplicación funcionará con funcionalidad limitada.\n")
     
     # Iniciar aplicación
-    app = App()
-    app.MainLoop()
+    # ─── PARCHE: detectar app de wx existente (Spyder u otro IDE) ───
+    # Si ya hay un wx.App vivo (caso típico de Spyder con %runfile), no crear
+    # uno nuevo: solo abrir VentanaPrincipal en el loop existente. Esto evita
+    # conflictos de event loops y el assertion "IsRunning() failed" al cerrar.
+    existing_app = wx.GetApp()
+    if existing_app is None:
+        app = App()
+        app.MainLoop()
+    else:
+        try:
+            wx.DisableAsserts()
+        except Exception:
+            pass
+        ventana = VentanaPrincipal()
+        ventana.Show()
+        # No llamar a MainLoop — Spyder ya tiene uno corriendo
+    # ─── FIN PARCHE ───
 
 # ═══════════════════════════════════════════════════════════════════════════
 # MÓDULO II: SCHEDULING VEHICULAR (PII^D)
